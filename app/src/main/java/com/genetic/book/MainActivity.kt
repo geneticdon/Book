@@ -1,6 +1,7 @@
 package com.genetic.book
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -16,9 +17,14 @@ import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.provider.Settings
-import android.text.Html
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.view.View
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -38,15 +44,22 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
@@ -66,19 +79,24 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -91,6 +109,7 @@ import java.util.zip.ZipInputStream
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 val Cream = Color(0xFFF3E6C8)
 val Gold = Color(0xFFC98A3B)
@@ -235,12 +254,37 @@ fun hideBook(c: Context, b: BookItem) {
     if (b.path.startsWith(c.filesDir.absolutePath)) File(b.path).delete()
 }
 
-fun savePos(c: Context, path: String, v: Int) {
-    c.getSharedPreferences("pos", Context.MODE_PRIVATE).edit().putInt(path, v).apply()
+fun savePos(c: Context, key: String, v: Int) {
+    c.getSharedPreferences("pos", Context.MODE_PRIVATE).edit().putInt(key, v).apply()
 }
 
-fun loadPos(c: Context, path: String): Int =
-    c.getSharedPreferences("pos", Context.MODE_PRIVATE).getInt(path, 0)
+fun loadPos(c: Context, key: String): Int =
+    c.getSharedPreferences("pos", Context.MODE_PRIVATE).getInt(key, 0)
+
+fun saveProgress(c: Context, path: String, f: Float) {
+    c.getSharedPreferences("prog", Context.MODE_PRIVATE).edit()
+        .putFloat(path, f.coerceIn(0f, 1f)).apply()
+}
+
+fun loadProgress(c: Context, path: String): Float =
+    c.getSharedPreferences("prog", Context.MODE_PRIVATE).getFloat(path, 0f)
+
+fun setLast(c: Context, path: String) {
+    c.getSharedPreferences("app", Context.MODE_PRIVATE).edit().putString("last", path).apply()
+}
+
+fun getLast(c: Context): String? =
+    c.getSharedPreferences("app", Context.MODE_PRIVATE).getString("last", null)
+
+fun loadBookmarks(c: Context, key: String): List<Int> {
+    val s = c.getSharedPreferences("bm", Context.MODE_PRIVATE).getString(key, "") ?: ""
+    return s.split(",").mapNotNull { it.toIntOrNull() }
+}
+
+fun saveBookmarks(c: Context, key: String, list: List<Int>) {
+    c.getSharedPreferences("bm", Context.MODE_PRIVATE).edit()
+        .putString(key, list.joinToString(",")).apply()
+}
 
 fun hasStorageAccess(c: Context): Boolean =
     if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
@@ -351,6 +395,14 @@ fun loadCover(c: Context, b: BookItem): Bitmap? {
     return bmp
 }
 
+@Composable
+fun rememberCover(b: BookItem): State<Bitmap?> {
+    val context = LocalContext.current
+    return produceState<Bitmap?>(null, b.path) {
+        value = withContext(Dispatchers.IO) { coverLock.withLock { loadCover(context, b) } }
+    }
+}
+
 /* ---------- App ---------- */
 
 @Composable
@@ -426,11 +478,15 @@ fun App(resumeTick: Int) {
         Splash()
     } else if (r != null) {
         if (r.type == "PDF") PdfReader(r, prefs) { reading = null }
-        else TextReader(r, r.type == "EPUB", prefs) { reading = null }
+        else if (r.type == "EPUB") EpubReader(r, prefs) { reading = null }
+        else TextReader(r, prefs) { reading = null }
     } else {
         Library(books, scanning, access, requestAccess) { b ->
             when (b.type) {
-                "PDF", "EPUB", "Text" -> reading = b
+                "PDF", "EPUB", "Text" -> {
+                    setLast(context, b.path)
+                    reading = b
+                }
                 else -> Toast.makeText(context, "এই format-এর reader পরের ধাপে আসছে", Toast.LENGTH_SHORT).show()
             }
         }
@@ -517,6 +573,8 @@ fun Splash() {
     }
 }
 
+/* ---------- Library ---------- */
+
 @Composable
 fun Library(
     books: SnapshotStateList<BookItem>,
@@ -529,8 +587,11 @@ fun Library(
     val scope = rememberCoroutineScope()
     val categories = listOf("All", "PDF", "EPUB", "Comic", "Text", "Other")
     var category by remember { mutableStateOf("All") }
+    var query by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var toRemove by remember { mutableStateOf<BookItem?>(null) }
+    val lastPath = remember { getLast(context) }
+    val lastBook = books.firstOrNull { it.path == lastPath }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) {
@@ -547,7 +608,10 @@ fun Library(
         }
     }
 
-    val shown = if (category == "All") books.toList() else books.filter { it.type == category }
+    val shown = books.filter {
+        (category == "All" || it.type == category) &&
+                (query.isBlank() || it.title.contains(query.trim(), ignoreCase = true))
+    }
 
     Box(
         Modifier
@@ -601,6 +665,34 @@ fun Library(
                 Spacer(Modifier.height(12.dp))
             }
             Row(
+                Modifier
+                    .fillMaxWidth()
+                    .glass(RoundedCornerShape(50))
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("🔍", fontSize = 14.sp)
+                Spacer(Modifier.width(10.dp))
+                Box(Modifier.weight(1f)) {
+                    if (query.isEmpty()) Text("বইয়ের নাম খুঁজুন...", color = Muted, fontSize = 14.sp)
+                    BasicTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        singleLine = true,
+                        textStyle = TextStyle(color = Cream, fontSize = 14.sp),
+                        cursorBrush = SolidColor(Gold),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (query.isNotEmpty()) {
+                    Text(
+                        "✕", color = Muted, fontSize = 14.sp,
+                        modifier = Modifier.clickable { query = "" }.padding(start = 8.dp)
+                    )
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(
                 Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -610,7 +702,9 @@ fun Library(
             if (shown.isEmpty()) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
-                        if (scanning) "বই খোঁজা হচ্ছে..." else "এখনো কোনো বই নেই।\nউপরের + চেপে বই যোগ করো।",
+                        if (scanning) "বই খোঁজা হচ্ছে..."
+                        else if (query.isNotBlank()) "কোনো বই পাওয়া যায়নি"
+                        else "এখনো কোনো বই নেই।\nউপরের + চেপে বই যোগ করো।",
                         color = Muted, textAlign = TextAlign.Center, fontSize = 15.sp
                     )
                 }
@@ -621,6 +715,11 @@ fun Library(
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                     contentPadding = PaddingValues(bottom = 24.dp)
                 ) {
+                    if (lastBook != null && category == "All" && query.isBlank()) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            ContinueCard(lastBook) { onOpen(lastBook) }
+                        }
+                    }
                     items(shown, key = { it.path }) { b -> BookCard(b, { onOpen(b) }, { toRemove = b }) }
                 }
             }
@@ -660,11 +759,73 @@ fun Chip(label: String, selected: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
+fun ProgressBar(f: Float) {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(4.dp)
+            .clip(RoundedCornerShape(2.dp))
+            .background(Color(0x44FFFFFF))
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth(f.coerceIn(0f, 1f))
+                .fillMaxHeight()
+                .background(Gold)
+        )
+    }
+}
+
+@Composable
+fun ContinueCard(b: BookItem, onClick: () -> Unit) {
+    val context = LocalContext.current
+    val cover by rememberCover(b)
+    val prog = loadProgress(context, b.path)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .glass()
+            .clickable(onClick = onClick)
+            .padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier
+                .width(54.dp)
+                .height(76.dp)
+                .clip(RoundedCornerShape(3.dp, 7.dp, 7.dp, 3.dp))
+                .background(Color(0xFF6B3F1F))
+        ) {
+            val c = cover
+            if (c != null) {
+                Image(
+                    bitmap = c.asImageBitmap(),
+                    contentDescription = null,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop
+                )
+            }
+        }
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Text("এখন পড়ছি", color = Gold, fontSize = 12.sp)
+            Text(
+                b.title.substringBeforeLast('.'), color = Cream, fontSize = 15.sp,
+                maxLines = 2, overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(8.dp))
+            ProgressBar(prog)
+            Spacer(Modifier.height(4.dp))
+            Text("${(prog * 100).toInt()}% পড়া হয়েছে", color = Muted, fontSize = 12.sp)
+        }
+    }
+}
+
+@Composable
 fun BookCard(b: BookItem, onClick: () -> Unit, onRemove: () -> Unit) {
     val context = LocalContext.current
-    val cover by produceState<Bitmap?>(null, b.path) {
-        value = withContext(Dispatchers.IO) { coverLock.withLock { loadCover(context, b) } }
-    }
+    val cover by rememberCover(b)
+    val prog = loadProgress(context, b.path)
     val tint = when (b.type) {
         "PDF" -> Color(0xFFB5523B)
         "EPUB" -> Color(0xFF3B7A57)
@@ -705,6 +866,14 @@ fun BookCard(b: BookItem, onClick: () -> Unit, onRemove: () -> Unit) {
                     .fillMaxHeight()
                     .background(Brush.horizontalGradient(listOf(Color(0x66000000), Color.Transparent)))
             )
+            if (prog > 0.01f) {
+                Box(
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(8.dp)
+                ) { ProgressBar(prog) }
+            }
             Box(
                 Modifier
                     .align(Alignment.TopEnd)
@@ -733,9 +902,17 @@ fun ReaderFrame(
     onBack: () -> Unit,
     onPrev: () -> Unit,
     onNext: () -> Unit,
+    progress: Float = 0f,
+    onSeek: ((Float) -> Unit)? = null,
+    bookmarks: List<Int>? = null,
+    marked: Boolean = false,
+    bookmarkLabel: (Int) -> String = { "" },
+    onToggleBookmark: () -> Unit = {},
+    onJumpBookmark: (Int) -> Unit = {},
     body: @Composable BoxScope.() -> Unit
 ) {
     var panel by remember { mutableStateOf(false) }
+    var seek by remember { mutableStateOf<Float?>(null) }
     BackHandler { if (panel) panel = false else onBack() }
 
     Box(
@@ -750,11 +927,15 @@ fun ReaderFrame(
                 .padding(12.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Chip("← ফিরে যাও", false, onBack)
+                Chip("← ফিরে", false, onBack)
                 Spacer(Modifier.weight(1f))
-                Text(counter, color = Muted, fontSize = 14.sp)
-                Spacer(Modifier.width(10.dp))
-                Chip("⚙ সেটিং", panel) { panel = !panel }
+                Text(counter, color = Muted, fontSize = 13.sp)
+                Spacer(Modifier.width(8.dp))
+                if (bookmarks != null) {
+                    Chip(if (marked) "★" else "☆", marked, onToggleBookmark)
+                    Spacer(Modifier.width(8.dp))
+                }
+                Chip("⚙", panel) { panel = !panel }
             }
             Spacer(Modifier.height(10.dp))
             Box(
@@ -764,20 +945,40 @@ fun ReaderFrame(
                     .clip(RoundedCornerShape(6.dp)),
                 content = body
             )
-            Spacer(Modifier.height(10.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Spacer(Modifier.height(6.dp))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     Modifier
                         .glass(RoundedCornerShape(50))
                         .clickable(onClick = onPrev)
-                        .padding(horizontal = 28.dp, vertical = 8.dp)
-                ) { Text("‹", color = Cream, fontSize = 26.sp) }
+                        .padding(horizontal = 22.dp, vertical = 6.dp)
+                ) { Text("‹", color = Cream, fontSize = 24.sp) }
+                if (onSeek != null) {
+                    Slider(
+                        value = (seek ?: progress).coerceIn(0f, 1f),
+                        onValueChange = { seek = it },
+                        onValueChangeFinished = {
+                            seek?.let { onSeek(it) }
+                            seek = null
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 6.dp),
+                        colors = SliderDefaults.colors(
+                            thumbColor = Gold,
+                            activeTrackColor = Gold,
+                            inactiveTrackColor = Color(0x44FFFFFF)
+                        )
+                    )
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
                 Box(
                     Modifier
                         .glass(RoundedCornerShape(50))
                         .clickable(onClick = onNext)
-                        .padding(horizontal = 28.dp, vertical = 8.dp)
-                ) { Text("›", color = Cream, fontSize = 26.sp) }
+                        .padding(horizontal = 22.dp, vertical = 6.dp)
+                ) { Text("›", color = Cream, fontSize = 24.sp) }
             }
         }
 
@@ -815,6 +1016,20 @@ fun ReaderFrame(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Chip("A-", false) { prefs.fontSize = max(12, prefs.fontSize - 2) }
                         Chip("A+", false) { prefs.fontSize = min(34, prefs.fontSize + 2) }
+                    }
+                }
+                if (bookmarks != null && bookmarks.isNotEmpty()) {
+                    Text("বুকমার্ক", color = Cream, fontSize = 14.sp)
+                    Row(
+                        Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        bookmarks.forEach { b ->
+                            Chip("★ " + bookmarkLabel(b), false) {
+                                onJumpBookmark(b)
+                                panel = false
+                            }
+                        }
                     }
                 }
             }
@@ -859,6 +1074,7 @@ fun FlipBook(
     onTarget: (Int) -> Unit,
     bg: Color,
     modifier: Modifier = Modifier,
+    swipeEnabled: Boolean = true,
     page: @Composable (Int) -> Unit
 ) {
     val prog = remember { Animatable(0f) }
@@ -884,12 +1100,12 @@ fun FlipBook(
     }
 
     Box(
-        modifier.pointerInput(total) {
+        modifier.pointerInput(total, swipeEnabled) {
             var dx = 0f
             detectHorizontalDragGestures(
                 onDragStart = { dx = 0f },
                 onDragEnd = {
-                    if (!anim) {
+                    if (!anim && swipeEnabled) {
                         if (dx < -90f) onTarget(min(from + 1, total - 1))
                         else if (dx > 90f) onTarget(max(from - 1, 0))
                     }
@@ -963,9 +1179,17 @@ fun PdfReader(book: BookItem, prefs: Prefs, onBack: () -> Unit) {
     val total = renderer?.pageCount ?: 0
     var target by remember { mutableIntStateOf(loadPos(context, book.path).coerceAtLeast(0)) }
     val cache = remember { mutableStateMapOf<Int, Bitmap>() }
-    val widthPx = context.resources.displayMetrics.widthPixels
+    val widthPx = (context.resources.displayMetrics.widthPixels * 1.5f).toInt()
+    var zoom by remember { mutableFloatStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+    var bms by remember { mutableStateOf(loadBookmarks(context, book.path)) }
 
-    LaunchedEffect(target) { savePos(context, book.path, target) }
+    LaunchedEffect(target) {
+        zoom = 1f
+        offset = Offset.Zero
+        savePos(context, book.path, target)
+        if (total > 0) saveProgress(context, book.path, (target + 1f) / total)
+    }
 
     LaunchedEffect(target, renderer) {
         if (renderer != null) {
@@ -983,25 +1207,84 @@ fun PdfReader(book: BookItem, prefs: Prefs, onBack: () -> Unit) {
         }
     }
 
+    val marked = target in bms
+
     ReaderFrame(
         prefs = prefs,
         counter = if (total > 0) "${target + 1} / $total" else "",
         showFont = false,
         onBack = onBack,
         onPrev = { target = max(0, target - 1) },
-        onNext = { target = min(max(0, total - 1), target + 1) }
+        onNext = { target = min(max(0, total - 1), target + 1) },
+        progress = if (total > 1) target / (total - 1f) else 0f,
+        onSeek = { f -> if (total > 0) target = (f * (total - 1)).roundToInt().coerceIn(0, total - 1) },
+        bookmarks = bms,
+        marked = marked,
+        bookmarkLabel = { "পাতা ${it + 1}" },
+        onToggleBookmark = {
+            bms = if (marked) bms.filter { it != target } else (bms + target).sorted()
+            saveBookmarks(context, book.path, bms)
+        },
+        onJumpBookmark = { target = it.coerceIn(0, max(0, total - 1)) }
     ) {
         if (renderer == null || total == 0) {
             Text("এই PDF খোলা গেল না", color = Muted, modifier = Modifier.align(Alignment.Center))
         } else {
-            FlipBook(total, prefs.effect, target, { target = it }, prefs.paperBg(), Modifier.fillMaxSize()) { i ->
+            FlipBook(
+                total, prefs.effect, target, { target = it }, prefs.paperBg(),
+                Modifier.fillMaxSize(), swipeEnabled = zoom <= 1.01f
+            ) { i ->
                 val bmp = cache[i]
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            detectTapGestures(onDoubleTap = {
+                                if (zoom > 1.01f) {
+                                    zoom = 1f
+                                    offset = Offset.Zero
+                                } else {
+                                    zoom = 2.5f
+                                }
+                            })
+                        }
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val pressed = event.changes.count { it.pressed }
+                                    if (pressed >= 2 || zoom > 1.01f) {
+                                        val zc = event.calculateZoom()
+                                        val pan = event.calculatePan()
+                                        val nz = (zoom * zc).coerceIn(1f, 5f)
+                                        val mx = (nz - 1f) * size.width / 2f
+                                        val my = (nz - 1f) * size.height / 2f
+                                        zoom = nz
+                                        offset = if (nz <= 1.01f) Offset.Zero
+                                        else Offset(
+                                            (offset.x + pan.x).coerceIn(-mx, mx),
+                                            (offset.y + pan.y).coerceIn(-my, my)
+                                        )
+                                        event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                    }
+                                } while (event.changes.any { it.pressed })
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
                     if (bmp != null) {
                         Image(
                             bitmap = bmp.asImageBitmap(),
                             contentDescription = null,
-                            modifier = Modifier.fillMaxSize(),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer(
+                                    scaleX = zoom,
+                                    scaleY = zoom,
+                                    translationX = offset.x,
+                                    translationY = offset.y
+                                ),
                             contentScale = ContentScale.Fit,
                             colorFilter = prefs.pdfFilter()
                         )
@@ -1014,32 +1297,43 @@ fun PdfReader(book: BookItem, prefs: Prefs, onBack: () -> Unit) {
     }
 }
 
-/* ---------- EPUB / TXT ---------- */
+/* ---------- EPUB (real formatting, via WebView) ---------- */
 
 fun attr(tag: String, name: String): String? =
     Regex("\\b$name\\s*=\\s*[\"']([^\"']*)[\"']", RegexOption.IGNORE_CASE).find(tag)?.groupValues?.get(1)
 
-fun epubToText(file: File): String {
-    val files = HashMap<String, ByteArray>()
-    file.inputStream().use { ins ->
-        ZipInputStream(ins).use { zip ->
+fun prepareEpub(context: Context, file: File): List<File> {
+    val dest = File(context.cacheDir, "epub/${file.absolutePath.hashCode()}_${file.length()}")
+    val done = File(dest, ".done")
+    if (!done.exists()) {
+        dest.deleteRecursively()
+        dest.mkdirs()
+        val root = dest.canonicalPath + File.separator
+        ZipInputStream(file.inputStream().buffered()).use { zip ->
             var e = zip.nextEntry
             while (e != null) {
-                val n = e.name
-                val l = n.lowercase()
-                if (!e.isDirectory && (l.endsWith(".xml") || l.endsWith(".opf") || l.endsWith(".xhtml") ||
-                            l.endsWith(".html") || l.endsWith(".htm"))
-                ) {
-                    files[n] = zip.readBytes()
+                val out = File(dest, e.name)
+                if (out.canonicalPath.startsWith(root)) {
+                    if (e.isDirectory) {
+                        out.mkdirs()
+                    } else {
+                        out.parentFile?.mkdirs()
+                        out.outputStream().use { zip.copyTo(it) }
+                    }
                 }
                 e = zip.nextEntry
             }
         }
+        done.writeText("ok")
     }
-    val container = files["META-INF/container.xml"]?.toString(Charsets.UTF_8) ?: return ""
-    val opfPath = Regex("full-path\\s*=\\s*\"([^\"]+)\"").find(container)?.groupValues?.get(1) ?: return ""
-    val opf = files[opfPath]?.toString(Charsets.UTF_8) ?: return ""
-    val dir = if (opfPath.contains('/')) opfPath.substringBeforeLast('/') + "/" else ""
+    val cf = File(dest, "META-INF/container.xml")
+    if (!cf.exists()) return emptyList()
+    val container = cf.readText()
+    val opfRel = Regex("full-path\\s*=\\s*\"([^\"]+)\"").find(container)?.groupValues?.get(1) ?: return emptyList()
+    val opfFile = File(dest, URLDecoder.decode(opfRel, "UTF-8"))
+    if (!opfFile.exists()) return emptyList()
+    val opf = opfFile.readText()
+    val baseDir = opfFile.parentFile ?: dest
 
     val manifest = HashMap<String, String>()
     Regex("<item\\s[^>]*>", RegexOption.IGNORE_CASE).findAll(opf).forEach { m ->
@@ -1047,26 +1341,323 @@ fun epubToText(file: File): String {
         val href = attr(m.value, "href")
         if (id != null && href != null) manifest[id] = href
     }
-
-    val sb = StringBuilder()
+    val spine = ArrayList<File>()
     Regex("<itemref\\s[^>]*>", RegexOption.IGNORE_CASE).findAll(opf).forEach { m ->
-        val idref = attr(m.value, "idref")
-        val href = idref?.let { manifest[it] }
+        val href = attr(m.value, "idref")?.let { manifest[it] }
         if (href != null) {
-            val clean = URLDecoder.decode(href.substringBefore('#'), "UTF-8")
-            val path = File(dir + clean).normalize().invariantSeparatorsPath
-            val bytes = files[path] ?: files[dir + clean]
-            if (bytes != null) {
-                var html = bytes.toString(Charsets.UTF_8)
-                html = html.replace(Regex("(?is)<head.*?</head>"), "")
-                    .replace(Regex("(?is)<(script|style).*?</\\1>"), "")
-                val t = Html.fromHtml(html, Html.FROM_HTML_MODE_LEGACY).toString().replace('\uFFFC', ' ')
-                if (t.isNotBlank()) sb.append(t.trim()).append("\n\n")
+            val f = File(baseDir, URLDecoder.decode(href.substringBefore('#'), "UTF-8"))
+            if (f.exists()) spine.add(f)
+        }
+    }
+    return spine
+}
+
+class WvRef {
+    var v: WebView? = null
+}
+
+const val LAYOUT_JS = """
+(function(){
+var W = window.innerWidth || 360, H = window.innerHeight || 640, P = 22;
+var st = document.getElementById('bk-style');
+if (!st) { st = document.createElement('style'); st.id = 'bk-style'; (document.head || document.documentElement).appendChild(st); }
+var css = 'html{margin:0!important;padding:0!important;height:' + H + 'px!important;overflow:hidden!important;background:' + BG + '!important;}'
+ + 'body{box-sizing:content-box!important;margin:0 0 0 ' + P + 'px!important;padding:' + P + 'px 0!important;height:' + (H - 2 * P) + 'px!important;width:' + (W - 2 * P) + 'px!important;max-width:none!important;column-width:' + (W - 2 * P) + 'px!important;column-gap:' + (2 * P) + 'px!important;column-fill:auto!important;background:transparent!important;line-height:1.55!important;overflow:visible!important;}'
+ + 'img,svg,video{max-width:100%!important;max-height:' + (H - 2 * P - 8) + 'px!important;object-fit:contain;}'
+ + 'h1,h2,h3{break-after:avoid;}';
+if (THEMED) { css += 'body,body *{color:' + FG + '!important;background-color:transparent!important;}'; } else { css += 'body{color:' + FG + ';}'; }
+st.textContent = css;
+window.__bk = {
+  W: W,
+  go: function(i){ window.scrollTo(i * W, 0); },
+  count: function(){ var el = document.scrollingElement || document.documentElement; return Math.max(1, Math.ceil((el.scrollWidth - 2) / W)); }
+};
+return 1;
+})();
+"""
+
+@Composable
+fun EpubReader(book: BookItem, prefs: Prefs, onBack: () -> Unit) {
+    val context = LocalContext.current
+    var spine by remember(book.path) { mutableStateOf<List<File>?>(null) }
+    LaunchedEffect(book.path) {
+        spine = withContext(Dispatchers.IO) {
+            try { prepareEpub(context, File(book.path)) } catch (e: Throwable) { emptyList() }
+        }
+    }
+    val sp = spine
+    if (sp == null || sp.isEmpty()) {
+        ReaderFrame(
+            prefs = prefs,
+            counter = "",
+            showFont = false,
+            onBack = onBack,
+            onPrev = {},
+            onNext = {}
+        ) {
+            Text(
+                if (sp == null) "লোড হচ্ছে..." else "এই বইটা পড়া গেল না",
+                color = Muted, modifier = Modifier.align(Alignment.Center)
+            )
+        }
+    } else {
+        EpubWebReader(book, sp, prefs, onBack)
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
+@Composable
+fun EpubWebReader(book: BookItem, spine: List<File>, prefs: Prefs, onBack: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val wvRef = remember { WvRef() }
+    var chapter by remember { mutableIntStateOf(0) }
+    var page by remember { mutableIntStateOf(0) }
+    var pageCount by remember { mutableIntStateOf(1) }
+    var loading by remember { mutableStateOf(true) }
+    var busy by remember { mutableStateOf(false) }
+    var pendingMode by remember { mutableStateOf("start") }
+    var pendingFrac by remember { mutableFloatStateOf(0f) }
+    var dir by remember { mutableFloatStateOf(-1f) }
+    val fold = remember { Animatable(0f) }
+    val key = "epub:" + book.path
+    var bms by remember { mutableStateOf(loadBookmarks(context, key)) }
+
+    fun cssHex(c: Color): String = String.format("#%06X", 0xFFFFFF and c.toArgb())
+    fun zoomPct(): Int = (prefs.fontSize * 100f / 18f).toInt()
+    fun curPos(): Int = chapter * 10000 + min(9999, page * 10000 / max(1, pageCount))
+
+    fun evalCount(cb: (Int) -> Unit) {
+        val w = wvRef.v ?: return
+        w.evaluateJavascript("(window.__bk?window.__bk.count():1)") { r ->
+            cb(r?.trim('"')?.toIntOrNull() ?: 1)
+        }
+    }
+
+    fun gotoPage(p: Int) {
+        page = p
+        wvRef.v?.evaluateJavascript("if(window.__bk){window.__bk.go($p);}", null)
+    }
+
+    fun applyLayout(view: WebView, then: () -> Unit) {
+        val themed = prefs.theme != "Light"
+        val js = "var BG='" + cssHex(prefs.paperBg()) + "',FG='" + cssHex(prefs.textColor()) +
+                "',THEMED=" + themed + ";" + LAYOUT_JS
+        view.evaluateJavascript(js) { then() }
+    }
+
+    fun onLoaded(view: WebView) {
+        applyLayout(view) {
+            view.postDelayed({
+                evalCount { n ->
+                    pageCount = n
+                    val p = when (pendingMode) {
+                        "end" -> n - 1
+                        "frac" -> (pendingFrac * n).toInt().coerceIn(0, n - 1)
+                        else -> 0
+                    }
+                    gotoPage(p)
+                    loading = false
+                    view.postDelayed({
+                        evalCount { n2 -> if (n2 > pageCount) pageCount = n2 }
+                    }, 900)
+                }
+            }, 250)
+        }
+    }
+
+    fun loadChapter(idx: Int, mode: String, frac: Float) {
+        val w = wvRef.v ?: return
+        val i = idx.coerceIn(0, spine.size - 1)
+        chapter = i
+        pendingMode = mode
+        pendingFrac = frac
+        loading = true
+        val html = try {
+            spine[i].readText()
+        } catch (e: Throwable) {
+            "<html><body>Error</body></html>"
+        }
+        w.loadDataWithBaseURL(Uri.fromFile(spine[i]).toString(), html, "text/html", "UTF-8", null)
+    }
+
+    fun turn(forward: Boolean) {
+        if (busy || loading) return
+        scope.launch {
+            busy = true
+            val canNext = page < pageCount - 1
+            val canPrev = page > 0
+            val ok = if (forward) canNext || chapter < spine.size - 1 else canPrev || chapter > 0
+            if (ok) {
+                dir = if (forward) -1f else 1f
+                if (prefs.effect != "None") {
+                    fold.animateTo(1f, tween(if (prefs.effect == "Slide") 150 else 230, easing = FastOutSlowInEasing))
+                }
+                if (forward) {
+                    if (canNext) gotoPage(page + 1) else loadChapter(chapter + 1, "start", 0f)
+                } else {
+                    if (canPrev) gotoPage(page - 1) else loadChapter(chapter - 1, "end", 0f)
+                }
+                delay(80)
+                var waited = 0
+                while (loading && waited < 2500) {
+                    delay(30)
+                    waited += 30
+                }
+                if (prefs.effect != "None") {
+                    fold.animateTo(0f, tween(if (prefs.effect == "Slide") 170 else 260, easing = FastOutSlowInEasing))
+                }
+            }
+            busy = false
+        }
+    }
+
+    fun seek(f: Float) {
+        val total = spine.size
+        val x = f.coerceIn(0f, 0.9999f) * total
+        val ch = x.toInt().coerceIn(0, total - 1)
+        loadChapter(ch, "frac", x - ch)
+    }
+
+    val turnRef = rememberUpdatedState<(Boolean) -> Unit>({ fwd -> turn(fwd) })
+    val loadedRef = rememberUpdatedState<(WebView) -> Unit>({ v -> onLoaded(v) })
+
+    DisposableEffect(Unit) {
+        onDispose {
+            try {
+                wvRef.v?.stopLoading()
+                wvRef.v?.destroy()
+            } catch (_: Throwable) {
+            }
+            wvRef.v = null
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        var tries = 0
+        while (wvRef.v == null && tries < 100) {
+            delay(20)
+            tries++
+        }
+        val pos = loadPos(context, key)
+        loadChapter((pos / 10000).coerceIn(0, spine.size - 1), "frac", (pos % 10000) / 10000f)
+    }
+
+    LaunchedEffect(prefs.theme, prefs.fontSize) {
+        val w = wvRef.v
+        if (w != null && !loading) {
+            val frac = page.toFloat() / max(1, pageCount)
+            w.settings.textZoom = zoomPct()
+            w.setBackgroundColor(prefs.paperBg().toArgb())
+            applyLayout(w) {
+                w.postDelayed({
+                    evalCount { n ->
+                        pageCount = n
+                        gotoPage((frac * n).toInt().coerceIn(0, n - 1))
+                    }
+                }, 250)
             }
         }
     }
-    return sb.toString().replace("\r", "").replace(Regex("\n{3,}"), "\n\n")
+
+    LaunchedEffect(chapter, page, pageCount, loading) {
+        if (!loading) {
+            savePos(context, key, curPos())
+            saveProgress(context, book.path, (chapter + (page + 1f) / max(1, pageCount)) / spine.size)
+        }
+    }
+
+    val overall = ((chapter + (page + 1f) / max(1, pageCount)) / spine.size).coerceIn(0f, 1f)
+    val marked = bms.any { it / 10000 == chapter && (it % 10000) * pageCount / 10000 == page }
+
+    ReaderFrame(
+        prefs = prefs,
+        counter = "${(overall * 100).toInt()}% · ${page + 1}/$pageCount",
+        showFont = true,
+        onBack = onBack,
+        onPrev = { turn(false) },
+        onNext = { turn(true) },
+        progress = overall,
+        onSeek = { f -> if (!busy) seek(f) },
+        bookmarks = bms,
+        marked = marked,
+        bookmarkLabel = { "অধ্যায় ${it / 10000 + 1} · ${(it % 10000) / 100}%" },
+        onToggleBookmark = {
+            bms = if (marked) {
+                bms.filter { !(it / 10000 == chapter && (it % 10000) * pageCount / 10000 == page) }
+            } else {
+                (bms + curPos()).sorted()
+            }
+            saveBookmarks(context, key, bms)
+        },
+        onJumpBookmark = { p -> loadChapter(p / 10000, "frac", (p % 10000) / 10000f) }
+    ) {
+        AndroidView(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    if (prefs.effect == "3D") {
+                        rotationY = -80f * fold.value
+                        cameraDistance = 14f * density
+                        transformOrigin = TransformOrigin(0f, 0.5f)
+                        alpha = 1f - 0.5f * fold.value
+                    } else if (prefs.effect == "Slide") {
+                        translationX = dir * size.width * 0.25f * fold.value
+                        alpha = 1f - 0.9f * fold.value
+                    }
+                },
+            factory = { ctx ->
+                WebView(ctx).apply {
+                    settings.javaScriptEnabled = true
+                    settings.allowFileAccess = true
+                    settings.setSupportZoom(false)
+                    settings.builtInZoomControls = false
+                    settings.textZoom = zoomPct()
+                    isVerticalScrollBarEnabled = false
+                    isHorizontalScrollBarEnabled = false
+                    overScrollMode = View.OVER_SCROLL_NEVER
+                    setBackgroundColor(prefs.paperBg().toArgb())
+                    webViewClient = object : WebViewClient() {
+                        override fun onPageFinished(view: WebView, url: String?) {
+                            loadedRef.value(view)
+                        }
+
+                        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean = true
+                    }
+                    val gd = GestureDetector(ctx, object : GestureDetector.SimpleOnGestureListener() {
+                        override fun onDown(e: MotionEvent): Boolean = true
+
+                        override fun onSingleTapUp(e: MotionEvent): Boolean {
+                            val third = width / 3f
+                            if (e.x < third) turnRef.value(false)
+                            else if (e.x > 2 * third) turnRef.value(true)
+                            return true
+                        }
+
+                        override fun onFling(e1: MotionEvent?, e2: MotionEvent, velocityX: Float, velocityY: Float): Boolean {
+                            if (abs(velocityX) > abs(velocityY) && abs(velocityX) > 400f) {
+                                turnRef.value(velocityX < 0f)
+                                return true
+                            }
+                            return false
+                        }
+                    })
+                    setOnTouchListener { _, ev ->
+                        gd.onTouchEvent(ev)
+                        true
+                    }
+                    wvRef.v = this
+                }
+            },
+            update = { }
+        )
+        if (loading && !busy) {
+            Text("লোড হচ্ছে...", color = prefs.textColor(), modifier = Modifier.align(Alignment.Center))
+        }
+    }
 }
+
+/* ---------- TXT ---------- */
 
 fun paginate(text: String, w: Int, h: Int, fontPx: Float): List<Int> {
     val paint = TextPaint(Paint.ANTI_ALIAS_FLAG)
@@ -1087,7 +1678,7 @@ fun paginate(text: String, w: Int, h: Int, fontPx: Float): List<Int> {
 }
 
 @Composable
-fun TextReader(book: BookItem, isEpub: Boolean, prefs: Prefs, onBack: () -> Unit) {
+fun TextReader(book: BookItem, prefs: Prefs, onBack: () -> Unit) {
     val context = LocalContext.current
     var text by remember(book.path) { mutableStateOf<String?>(null) }
     var starts by remember { mutableStateOf<List<Int>>(emptyList()) }
@@ -1097,9 +1688,7 @@ fun TextReader(book: BookItem, isEpub: Boolean, prefs: Prefs, onBack: () -> Unit
     LaunchedEffect(book.path) {
         text = withContext(Dispatchers.IO) {
             try {
-                val f = File(book.path)
-                if (isEpub) epubToText(f)
-                else f.readText(Charsets.UTF_8).replace("\r", "")
+                File(book.path).readText(Charsets.UTF_8).replace("\r", "")
             } catch (e: Throwable) {
                 ""
             }
@@ -1109,6 +1698,7 @@ fun TextReader(book: BookItem, isEpub: Boolean, prefs: Prefs, onBack: () -> Unit
         starts.getOrNull(target)?.let {
             charPos = it
             savePos(context, book.path, it)
+            saveProgress(context, book.path, (target + 1f) / starts.size)
         }
     }
 
@@ -1118,7 +1708,9 @@ fun TextReader(book: BookItem, isEpub: Boolean, prefs: Prefs, onBack: () -> Unit
         showFont = true,
         onBack = onBack,
         onPrev = { target = max(0, target - 1) },
-        onNext = { target = min(max(0, starts.size - 1), target + 1) }
+        onNext = { target = min(max(0, starts.size - 1), target + 1) },
+        progress = if (starts.size > 1) target / (starts.size - 1f) else 0f,
+        onSeek = { f -> if (starts.isNotEmpty()) target = (f * (starts.size - 1)).roundToInt().coerceIn(0, starts.size - 1) }
     ) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val density = LocalDensity.current
