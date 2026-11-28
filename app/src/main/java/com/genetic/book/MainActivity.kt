@@ -1,14 +1,21 @@
 package com.genetic.book
 
+import android.Manifest
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.text.Html
 import android.text.StaticLayout
 import android.text.TextPaint
@@ -135,6 +142,8 @@ class Prefs {
 }
 
 class MainActivity : ComponentActivity() {
+    private var resumeTick by mutableIntStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -142,8 +151,13 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) { App() }
+            MaterialTheme(colorScheme = darkColorScheme()) { App(resumeTick) }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumeTick++
     }
 }
 
@@ -204,6 +218,23 @@ fun loadBooks(c: Context): List<BookItem> {
     }
 }
 
+fun loadHidden(c: Context): MutableSet<String> {
+    val s = c.getSharedPreferences("hidden", Context.MODE_PRIVATE).getStringSet("set", emptySet())
+    return HashSet(s ?: emptySet())
+}
+
+fun saveHidden(c: Context, set: Set<String>) {
+    c.getSharedPreferences("hidden", Context.MODE_PRIVATE).edit()
+        .putStringSet("set", HashSet(set)).apply()
+}
+
+fun hideBook(c: Context, b: BookItem) {
+    val h = loadHidden(c)
+    h.add(b.path)
+    saveHidden(c, h)
+    if (b.path.startsWith(c.filesDir.absolutePath)) File(b.path).delete()
+}
+
 fun savePos(c: Context, path: String, v: Int) {
     c.getSharedPreferences("pos", Context.MODE_PRIVATE).edit().putInt(path, v).apply()
 }
@@ -211,19 +242,185 @@ fun savePos(c: Context, path: String, v: Int) {
 fun loadPos(c: Context, path: String): Int =
     c.getSharedPreferences("pos", Context.MODE_PRIVATE).getInt(path, 0)
 
+fun hasStorageAccess(c: Context): Boolean =
+    if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
+    else c.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+
+fun scanStorage(): List<File> {
+    val root = Environment.getExternalStorageDirectory()
+    val out = ArrayList<File>()
+    fun walk(d: File, depth: Int) {
+        if (depth > 8) return
+        val list = d.listFiles() ?: return
+        for (f in list) {
+            val n = f.name
+            if (n.startsWith(".")) continue
+            if (f.isDirectory) {
+                if (depth == 0 && n.equals("Android", true)) continue
+                walk(f, depth + 1)
+            } else {
+                val ext = n.substringAfterLast('.', "").lowercase()
+                if ((ext == "pdf" || ext == "epub" || ext == "cbz") && f.length() > 0) out.add(f)
+            }
+        }
+    }
+    walk(root, 0)
+    return out
+}
+
+/* ---------- Covers ---------- */
+
+val coverLock = Mutex()
+
+fun pdfCover(path: String): Bitmap? {
+    return try {
+        val pfd = ParcelFileDescriptor.open(File(path), ParcelFileDescriptor.MODE_READ_ONLY)
+        val r = PdfRenderer(pfd)
+        try {
+            if (r.pageCount == 0) {
+                null
+            } else {
+                val p = r.openPage(0)
+                try {
+                    val w = 360
+                    val h = (w.toFloat() * p.height / p.width).toInt()
+                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    bmp.eraseColor(android.graphics.Color.WHITE)
+                    p.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    bmp
+                } finally {
+                    p.close()
+                }
+            }
+        } finally {
+            r.close()
+            pfd.close()
+        }
+    } catch (e: Throwable) {
+        null
+    }
+}
+
+fun epubCover(path: String): Bitmap? {
+    return try {
+        var result: Bitmap? = null
+        ZipInputStream(File(path).inputStream()).use { zip ->
+            var e = zip.nextEntry
+            while (e != null && result == null) {
+                val l = e.name.lowercase()
+                if (!e.isDirectory && l.contains("cover") &&
+                    (l.endsWith(".jpg") || l.endsWith(".jpeg") || l.endsWith(".png"))
+                ) {
+                    val bytes = zip.readBytes()
+                    val o = BitmapFactory.Options()
+                    o.inJustDecodeBounds = true
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
+                    var s = 1
+                    while (o.outWidth / s > 800) s *= 2
+                    val o2 = BitmapFactory.Options()
+                    o2.inSampleSize = s
+                    result = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o2)
+                }
+                e = zip.nextEntry
+            }
+        }
+        result
+    } catch (e: Throwable) {
+        null
+    }
+}
+
+fun loadCover(c: Context, b: BookItem): Bitmap? {
+    val dir = File(c.cacheDir, "covers")
+    dir.mkdirs()
+    val f = File(b.path)
+    val cf = File(dir, "${b.path.hashCode()}_${f.length()}_${f.lastModified()}.jpg")
+    if (cf.exists()) {
+        val cached = BitmapFactory.decodeFile(cf.absolutePath)
+        if (cached != null) return cached
+    }
+    val bmp = when (b.type) {
+        "PDF" -> pdfCover(b.path)
+        "EPUB" -> epubCover(b.path)
+        else -> null
+    } ?: return null
+    try {
+        cf.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 85, it) }
+    } catch (_: Throwable) {
+    }
+    return bmp
+}
+
 /* ---------- App ---------- */
 
 @Composable
-fun App() {
+fun App(resumeTick: Int) {
     val context = LocalContext.current
     val prefs = remember { Prefs() }
     var showSplash by remember { mutableStateOf(true) }
     var reading by remember { mutableStateOf<BookItem?>(null) }
     val books = remember { mutableStateListOf<BookItem>().apply { addAll(loadBooks(context)) } }
+    var access by remember { mutableStateOf(hasStorageAccess(context)) }
+    var scanning by remember { mutableStateOf(false) }
+    var scanTick by remember { mutableIntStateOf(0) }
+
+    val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        scanTick++
+    }
+
     LaunchedEffect(Unit) {
         delay(3000)
         showSplash = false
     }
+
+    LaunchedEffect(resumeTick, scanTick) {
+        access = hasStorageAccess(context)
+        if (access) {
+            scanning = true
+            val found = withContext(Dispatchers.IO) {
+                try { scanStorage() } catch (e: Throwable) { emptyList() }
+            }
+            val hidden = loadHidden(context)
+            val have = books.map { it.path }.toHashSet()
+            var changed = false
+            found.forEach { f ->
+                if (f.absolutePath !in hidden && f.absolutePath !in have) {
+                    books.add(BookItem(f.name, f.absolutePath, typeOf(f.name)))
+                    changed = true
+                }
+            }
+            val gone = books.filter { !File(it.path).exists() }
+            if (gone.isNotEmpty()) {
+                books.removeAll(gone)
+                changed = true
+            }
+            if (changed) {
+                val sorted = books.sortedBy { it.title.lowercase() }
+                books.clear()
+                books.addAll(sorted)
+                saveBooks(context, books)
+            }
+            scanning = false
+        }
+    }
+
+    val requestAccess: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                context.startActivity(
+                    Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + context.packageName))
+                )
+            } catch (e: Exception) {
+                try {
+                    context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                } catch (_: Exception) {
+                }
+            }
+        } else {
+            permLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+    }
+
     val r = reading
     if (showSplash) {
         Splash()
@@ -231,7 +428,7 @@ fun App() {
         if (r.type == "PDF") PdfReader(r, prefs) { reading = null }
         else TextReader(r, r.type == "EPUB", prefs) { reading = null }
     } else {
-        Library(books) { b ->
+        Library(books, scanning, access, requestAccess) { b ->
             when (b.type) {
                 "PDF", "EPUB", "Text" -> reading = b
                 else -> Toast.makeText(context, "এই format-এর reader পরের ধাপে আসছে", Toast.LENGTH_SHORT).show()
@@ -321,13 +518,19 @@ fun Splash() {
 }
 
 @Composable
-fun Library(books: SnapshotStateList<BookItem>, onOpen: (BookItem) -> Unit) {
+fun Library(
+    books: SnapshotStateList<BookItem>,
+    scanning: Boolean,
+    access: Boolean,
+    onRequestAccess: () -> Unit,
+    onOpen: (BookItem) -> Unit
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val categories = listOf("All", "PDF", "EPUB", "Comic", "Text", "Other")
     var category by remember { mutableStateOf("All") }
     var busy by remember { mutableStateOf(false) }
-    var toDelete by remember { mutableStateOf<BookItem?>(null) }
+    var toRemove by remember { mutableStateOf<BookItem?>(null) }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) {
@@ -369,7 +572,10 @@ fun Library(books: SnapshotStateList<BookItem>, onOpen: (BookItem) -> Unit) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("Book", color = Cream, fontSize = 38.sp, fontFamily = FontFamily.Serif, fontWeight = FontWeight.Bold)
-                    Text(if (busy) "বই যোগ হচ্ছে..." else "আমার লাইব্রেরি", color = Muted, fontSize = 14.sp)
+                    Text(
+                        if (busy) "বই যোগ হচ্ছে..." else if (scanning) "বই খোঁজা হচ্ছে..." else "আমার লাইব্রেরি · ${books.size} টি বই",
+                        color = Muted, fontSize = 14.sp
+                    )
                 }
                 Box(
                     Modifier
@@ -378,7 +584,22 @@ fun Library(books: SnapshotStateList<BookItem>, onOpen: (BookItem) -> Unit) {
                         .padding(horizontal = 20.dp, vertical = 10.dp)
                 ) { Text("+", color = Cream, fontSize = 26.sp) }
             }
-            Spacer(Modifier.height(18.dp))
+            Spacer(Modifier.height(14.dp))
+            if (!access) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .glass()
+                        .clickable(onClick = onRequestAccess)
+                        .padding(16.dp)
+                ) {
+                    Text(
+                        "ফোনের সব PDF আর EPUB নিজে নিজে যোগ করতে এখানে চাপো আর অনুমতি দাও",
+                        color = Cream, fontSize = 14.sp
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+            }
             Row(
                 Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -389,7 +610,7 @@ fun Library(books: SnapshotStateList<BookItem>, onOpen: (BookItem) -> Unit) {
             if (shown.isEmpty()) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
-                        "এখনো কোনো বই নেই।\nউপরের + চেপে বই যোগ করো।",
+                        if (scanning) "বই খোঁজা হচ্ছে..." else "এখনো কোনো বই নেই।\nউপরের + চেপে বই যোগ করো।",
                         color = Muted, textAlign = TextAlign.Center, fontSize = 15.sp
                     )
                 }
@@ -400,27 +621,27 @@ fun Library(books: SnapshotStateList<BookItem>, onOpen: (BookItem) -> Unit) {
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                     contentPadding = PaddingValues(bottom = 24.dp)
                 ) {
-                    items(shown) { b -> BookCard(b, { onOpen(b) }, { toDelete = b }) }
+                    items(shown, key = { it.path }) { b -> BookCard(b, { onOpen(b) }, { toRemove = b }) }
                 }
             }
         }
     }
 
-    val d = toDelete
+    val d = toRemove
     if (d != null) {
         AlertDialog(
-            onDismissRequest = { toDelete = null },
-            title = { Text("বইটা মুছে ফেলবে?") },
-            text = { Text(d.title) },
+            onDismissRequest = { toRemove = null },
+            title = { Text("লাইব্রেরি থেকে সরাবে?") },
+            text = { Text("${d.title}\n\nফোনের আসল ফাইল মুছবে না।") },
             confirmButton = {
                 TextButton(onClick = {
-                    File(d.path).delete()
+                    hideBook(context, d)
                     books.remove(d)
                     saveBooks(context, books)
-                    toDelete = null
-                }) { Text("মুছো") }
+                    toRemove = null
+                }) { Text("সরাও") }
             },
-            dismissButton = { TextButton(onClick = { toDelete = null }) { Text("না") } }
+            dismissButton = { TextButton(onClick = { toRemove = null }) { Text("না") } }
         )
     }
 }
@@ -439,7 +660,11 @@ fun Chip(label: String, selected: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-fun BookCard(b: BookItem, onClick: () -> Unit, onDelete: () -> Unit) {
+fun BookCard(b: BookItem, onClick: () -> Unit, onRemove: () -> Unit) {
+    val context = LocalContext.current
+    val cover by produceState<Bitmap?>(null, b.path) {
+        value = withContext(Dispatchers.IO) { coverLock.withLock { loadCover(context, b) } }
+    }
     val tint = when (b.type) {
         "PDF" -> Color(0xFFB5523B)
         "EPUB" -> Color(0xFF3B7A57)
@@ -450,28 +675,50 @@ fun BookCard(b: BookItem, onClick: () -> Unit, onDelete: () -> Unit) {
     Column(
         Modifier
             .glass()
-            .padding(12.dp)
+            .padding(10.dp)
     ) {
         Box(
             Modifier
                 .fillMaxWidth()
-                .aspectRatio(0.72f)
+                .aspectRatio(0.7f)
                 .clip(RoundedCornerShape(4.dp, 10.dp, 10.dp, 4.dp))
                 .background(Brush.verticalGradient(listOf(tint, tint.copy(alpha = 0.6f))))
-                .clickable(onClick = onClick),
-            contentAlignment = Alignment.Center
+                .clickable(onClick = onClick)
         ) {
-            Text(b.type, color = Cream, fontSize = 22.sp, fontFamily = FontFamily.Serif, fontWeight = FontWeight.Bold)
+            val c = cover
+            if (c != null) {
+                Image(
+                    bitmap = c.asImageBitmap(),
+                    contentDescription = null,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop
+                )
+            } else {
+                Text(
+                    b.type, color = Cream, fontSize = 22.sp, fontFamily = FontFamily.Serif,
+                    fontWeight = FontWeight.Bold, modifier = Modifier.align(Alignment.Center)
+                )
+            }
+            Box(
+                Modifier
+                    .width(12.dp)
+                    .fillMaxHeight()
+                    .background(Brush.horizontalGradient(listOf(Color(0x66000000), Color.Transparent)))
+            )
+            Box(
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .clip(CircleShape)
+                    .background(Color(0x99000000))
+                    .clickable(onClick = onRemove)
+                    .padding(horizontal = 9.dp, vertical = 3.dp)
+            ) { Text("✕", color = Cream, fontSize = 12.sp) }
         }
         Spacer(Modifier.height(8.dp))
         Text(
-            b.title, color = Cream, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.clickable(onClick = onClick)
-        )
-        Spacer(Modifier.height(6.dp))
-        Text(
-            "মুছে ফেলো", color = Muted, fontSize = 11.sp,
-            modifier = Modifier.clickable(onClick = onDelete).padding(vertical = 4.dp)
+            b.title.substringBeforeLast('.'), color = Cream, fontSize = 13.sp,
+            maxLines = 2, overflow = TextOverflow.Ellipsis
         )
     }
 }
