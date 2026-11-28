@@ -1,210 +1,440 @@
 package com.genetic.book
 
+import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
+import android.provider.OpenableColumns
+import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.foundation.Canvas
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.*
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.*
+import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.*
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import kotlin.math.max
+
+val Cream = Color(0xFFF3E6C8)
+val Gold = Color(0xFFC98A3B)
+val Muted = Color(0xFFB89B72)
+
+data class BookItem(val title: String, val uri: Uri, val type: String)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.statusBarColor = android.graphics.Color.rgb(25, 23, 21)
-        window.navigationBarColor = android.graphics.Color.rgb(25, 23, 21)
-        setContent { BookApp() }
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) { App() }
+        }
+    }
+}
+
+fun Modifier.glass(shape: Shape = RoundedCornerShape(22.dp)): Modifier = this
+    .clip(shape)
+    .background(Brush.linearGradient(listOf(Color(0x33FFFFFF), Color(0x0DFFFFFF))))
+    .border(1.dp, Brush.linearGradient(listOf(Color(0x66FFFFFF), Color(0x11FFFFFF))), shape)
+
+fun fileName(context: Context, uri: Uri): String {
+    var name = "Book"
+    try {
+        context.contentResolver.query(uri, null, null, null, null)?.use { c ->
+            val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (i >= 0 && c.moveToFirst()) name = c.getString(i)
+        }
+    } catch (_: Exception) {}
+    return name
+}
+
+fun typeOf(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
+    "pdf" -> "PDF"
+    "epub" -> "EPUB"
+    "cbz", "cbr" -> "Comic"
+    "txt" -> "Text"
+    else -> "Other"
+}
+
+@Composable
+fun App() {
+    var showSplash by remember { mutableStateOf(true) }
+    var reading by remember { mutableStateOf<Uri?>(null) }
+    val books = remember { mutableStateListOf<BookItem>() }
+    LaunchedEffect(Unit) {
+        delay(3000)
+        showSplash = false
+    }
+    val r = reading
+    if (showSplash) Splash()
+    else if (r != null) PdfReader(r) { reading = null }
+    else Library(books) { reading = it }
+}
+
+@Composable
+fun VintageBook() {
+    val t = rememberInfiniteTransition(label = "book")
+    val flip by t.animateFloat(
+        0f, -180f,
+        infiniteRepeatable(tween(2400, easing = FastOutSlowInEasing), RepeatMode.Restart),
+        label = "flip"
+    )
+    val bob by t.animateFloat(
+        -6f, 6f,
+        infiniteRepeatable(tween(2000, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "bob"
+    )
+    val pageShape = RoundedCornerShape(2.dp, 8.dp, 8.dp, 2.dp)
+    Box(
+        Modifier
+            .size(200.dp, 260.dp)
+            .graphicsLayer { translationY = bob * density }
+    ) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .clip(RoundedCornerShape(6.dp, 14.dp, 14.dp, 6.dp))
+                .background(Brush.verticalGradient(listOf(Color(0xFF6B3F1F), Color(0xFF3E2210))))
+        )
+        Box(
+            Modifier
+                .fillMaxSize()
+                .padding(start = 12.dp, top = 9.dp, bottom = 9.dp, end = 9.dp)
+                .background(Cream, pageShape)
+                .drawBehind {
+                    for (i in 1..9) {
+                        val y = size.height * i / 10f
+                        drawLine(
+                            Color(0x33000000),
+                            Offset(size.width * 0.14f, y),
+                            Offset(size.width * 0.86f, y),
+                            2f
+                        )
+                    }
+                }
+        )
+        Box(
+            Modifier
+                .fillMaxSize()
+                .padding(start = 12.dp, top = 9.dp, bottom = 9.dp, end = 9.dp)
+                .graphicsLayer {
+                    rotationY = flip
+                    cameraDistance = 14f * density
+                    transformOrigin = TransformOrigin(0f, 0.5f)
+                }
+                .background(Color(0xFFE6D2A6), pageShape)
+        )
+        Box(
+            Modifier
+                .width(14.dp)
+                .fillMaxHeight()
+                .background(Color(0xFF2B170B), RoundedCornerShape(6.dp, 0.dp, 0.dp, 6.dp))
+        )
     }
 }
 
 @Composable
-fun BookApp() {
-    val context = LocalContext.current
-    var pdf by remember { mutableStateOf<LoadedPdf?>(null) }
-    var page by remember { mutableIntStateOf(0) }
-    var mode by remember { mutableStateOf("3D") }
-    var bitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var zoom by remember { mutableFloatStateOf(1f) }
-    var tool by remember { mutableStateOf("Read") }
-    var strokes by remember { mutableStateOf(listOf<List<Offset>>()) }
-    var activeStroke by remember { mutableStateOf(listOf<Offset>()) }
-    var message by remember { mutableStateOf("Open a PDF to begin reading") }
+fun Splash() {
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Brush.verticalGradient(listOf(Color(0xFF2A1B12), Color(0xFF0F0A07)))),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            VintageBook()
+            Spacer(Modifier.height(36.dp))
+            Text("Book", color = Cream, fontSize = 40.sp, fontFamily = FontFamily.Serif, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(6.dp))
+            Text("তোমার বইয়ের জগৎ", color = Muted, fontSize = 15.sp)
+        }
+    }
+}
 
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        if (uri != null) {
+@Composable
+fun Library(books: SnapshotStateList<BookItem>, onOpenPdf: (Uri) -> Unit) {
+    val context = LocalContext.current
+    val categories = listOf("All", "PDF", "EPUB", "Comic", "Text", "Other")
+    var category by remember { mutableStateOf("All") }
+
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        uris.forEach { uri ->
             try {
-                context.contentResolver.takePersistableUriPermission(
-                    uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
+                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             } catch (_: Exception) {}
-            pdf?.close()
-            pdf = null
-            page = 0
-            strokes = emptyList()
-            message = "Loading PDF…"
-            // Renderer is opened from a duplicated file descriptor and kept for this session.
-            try {
-                val pfd = context.contentResolver.openFileDescriptor(uri, "r")
-                if (pfd != null) {
-                    pdf = LoadedPdf(pfd, PdfRenderer(pfd))
-                    message = "${pdf!!.renderer.pageCount} pages"
-                } else message = "Could not open this PDF"
-            } catch (e: Exception) { message = "Could not open PDF: ${e.message}" }
+            if (books.none { it.uri == uri }) {
+                val name = fileName(context, uri)
+                books.add(BookItem(name, uri, typeOf(name)))
+            }
         }
     }
 
-    LaunchedEffect(pdf, page) {
-        val source = pdf ?: return@LaunchedEffect
-        bitmap = withContext(Dispatchers.IO) { source.render(page) }
-    }
+    val shown = if (category == "All") books.toList() else books.filter { it.type == category }
 
-    val rotation by animateFloatAsState(
-        targetValue = if (mode == "3D") 0f else 0f, label = "page"
-    )
-
-    MaterialTheme(colorScheme = darkColorScheme(
-        background = Color(0xFF191715), surface = Color(0xFF26221F),
-        primary = Color(0xFFD6B77A), onBackground = Color(0xFFF3EBDD),
-        onSurface = Color(0xFFF3EBDD)
-    )) {
-        Column(Modifier.fillMaxSize().background(Color(0xFF191715)).padding(16.dp)) {
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Brush.verticalGradient(listOf(Color(0xFF2A1B12), Color(0xFF0F0A07))))
+            .drawBehind {
+                val c = Offset(size.width * 0.85f, size.height * 0.12f)
+                drawCircle(
+                    Brush.radialGradient(listOf(Color(0x55C98A3B), Color.Transparent), center = c, radius = size.width * 0.6f),
+                    radius = size.width * 0.6f,
+                    center = c
+                )
+            }
+    ) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .systemBarsPadding()
+                .padding(horizontal = 20.dp)
+        ) {
+            Spacer(Modifier.height(16.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("BOOK", color = Color(0xFFD6B77A), fontSize = 24.sp, fontWeight = FontWeight.Bold)
-                    Text("Your quiet reading space", color = Color(0xFFB9ADA0), fontSize = 12.sp)
+                    Text("Book", color = Cream, fontSize = 38.sp, fontFamily = FontFamily.Serif, fontWeight = FontWeight.Bold)
+                    Text("আমার লাইব্রেরি", color = Muted, fontSize = 14.sp)
                 }
-                IconButton(onClick = { picker.launch(arrayOf("application/pdf")) }) {
-                    Icon(Icons.Default.FolderOpen, "Open PDF", tint = Color(0xFFD6B77A))
-                }
+                Box(
+                    Modifier
+                        .glass(CircleShape)
+                        .clickable { picker.launch(arrayOf("*/*")) }
+                        .padding(horizontal = 20.dp, vertical = 10.dp)
+                ) { Text("+", color = Cream, fontSize = 26.sp) }
             }
-            Spacer(Modifier.height(14.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(selected = mode == "3D", onClick = { mode = "3D" }, label = { Text("Realistic 3D") })
-                FilterChip(selected = mode == "2D", onClick = { mode = "2D" }, label = { Text("Simple 2D") })
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = { zoom = 1f }) { Text("Fit") }
-            }
-            Spacer(Modifier.height(10.dp))
-            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                if (bitmap == null) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(Icons.Default.MenuBook, null, tint = Color(0xFFD6B77A), modifier = Modifier.size(68.dp))
-                        Spacer(Modifier.height(12.dp))
-                        Text(message, color = Color(0xFFB9ADA0))
-                        Spacer(Modifier.height(16.dp))
-                        Button(onClick = { picker.launch(arrayOf("application/pdf")) }) { Text("Choose PDF") }
-                    }
-                } else {
+            Spacer(Modifier.height(18.dp))
+            Row(
+                Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                categories.forEach { c ->
+                    val sel = c == category
                     Box(
-                        Modifier.fillMaxWidth().padding(horizontal = 5.dp)
-                            .shadow(18.dp, RoundedCornerShape(5.dp))
-                            .clip(RoundedCornerShape(5.dp))
-                            .background(Color(0xFFF5EEDC))
-                            .pointerInput(tool, zoom) {
-                                detectTransformGestures { _, pan, scale, _ ->
-                                    zoom = (zoom * scale).coerceIn(0.7f, 4f)
-                                }
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Canvas(Modifier.fillMaxWidth().aspectRatio(
-                            bitmap!!.width.toFloat() / max(1, bitmap!!.height).toFloat()
-                        )) {
-                            drawImage(bitmap!!.asImageBitmap(),
-                                dstSize = androidx.compose.ui.unit.IntSize(size.width.toInt(), size.height.toInt()))
-                            // Annotation strokes are stored in normalized page coordinates.
-                            strokes.forEach { pathPoints ->
-                                if (pathPoints.size > 1) {
-                                    val path = Path().apply {
-                                        moveTo(pathPoints.first().x * size.width, pathPoints.first().y * size.height)
-                                        pathPoints.drop(1).forEach { lineTo(it.x * size.width, it.y * size.height) }
-                                    }
-                                    drawPath(path, Color(0xFFFFD54F), style = Stroke(width = 8f))
-                                }
-                            }
-                            if (activeStroke.size > 1) {
-                                val path = Path().apply {
-                                    moveTo(activeStroke.first().x * size.width, activeStroke.first().y * size.height)
-                                    activeStroke.drop(1).forEach { lineTo(it.x * size.width, it.y * size.height) }
-                                }
-                                drawPath(path, Color(0xFFFFD54F), style = Stroke(width = 8f))
-                            }
+                        Modifier
+                            .glass(RoundedCornerShape(50))
+                            .background(if (sel) Color(0x55C98A3B) else Color.Transparent)
+                            .clickable { category = c }
+                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                    ) { Text(c, color = if (sel) Cream else Muted, fontSize = 14.sp) }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+            if (shown.isEmpty()) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        "এখনো কোনো বই নেই।\nউপরের + চেপে বই যোগ করো।",
+                        color = Muted, textAlign = TextAlign.Center, fontSize = 15.sp
+                    )
+                }
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(2),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                    contentPadding = PaddingValues(bottom = 24.dp)
+                ) {
+                    items(shown) { b ->
+                        BookCard(b) {
+                            if (b.type == "PDF") onOpenPdf(b.uri)
+                            else Toast.makeText(context, "এই format-এর reader পরের ধাপে আসছে", Toast.LENGTH_SHORT).show()
                         }
                     }
-                    Text("Zoom ${(zoom * 100).toInt()}%", color = Color(0xFFB9ADA0), modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp))
                 }
             }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                IconButton(enabled = page > 0, onClick = { page--; strokes = emptyList() }) {
-                    Icon(Icons.Default.ChevronLeft, "Previous page")
-                }
-                Text(if (pdf == null) "No book open" else "Page ${page + 1} / ${pdf!!.renderer.pageCount}",
-                    color = Color(0xFFF3EBDD), fontWeight = FontWeight.Medium)
-                IconButton(enabled = pdf != null && page < (pdf?.renderer?.pageCount ?: 1) - 1,
-                    onClick = { page++; strokes = emptyList() }) {
-                    Icon(Icons.Default.ChevronRight, "Next page")
-                }
-            }
-            Divider(color = Color(0xFF49413A))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                ToolButton("Read", Icons.Default.MenuBook, tool) { tool = "Read" }
-                ToolButton("Highlight", Icons.Default.Highlight, tool) { tool = "Highlight" }
-                ToolButton("Pen", Icons.Default.Edit, tool) { tool = "Pen" }
-                ToolButton("Erase", Icons.Default.AutoFixNormal, tool) { strokes = emptyList(); activeStroke = emptyList(); tool = "Erase" }
-                ToolButton("Bookmark", Icons.Default.BookmarkBorder, tool) { tool = "Bookmark" }
-            }
-            Text("MVP preview • PDF pages render offline on your device", color = Color(0xFF8F8378), fontSize = 10.sp, modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 8.dp))
         }
     }
 }
 
 @Composable
-fun ToolButton(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, selected: String, onClick: () -> Unit) {
-    TextButton(onClick = onClick) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Icon(icon, null, tint = if (selected == label) Color(0xFFD6B77A) else Color(0xFFB9ADA0))
-            Text(label, fontSize = 10.sp, color = if (selected == label) Color(0xFFD6B77A) else Color(0xFFB9ADA0))
+fun BookCard(b: BookItem, onClick: () -> Unit) {
+    val tint = when (b.type) {
+        "PDF" -> Color(0xFFB5523B)
+        "EPUB" -> Color(0xFF3B7A57)
+        "Comic" -> Color(0xFF3B5FA8)
+        "Text" -> Color(0xFF8A6D3B)
+        else -> Color(0xFF6B5B7B)
+    }
+    Column(
+        Modifier
+            .glass()
+            .clickable(onClick = onClick)
+            .padding(12.dp)
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .aspectRatio(0.72f)
+                .clip(RoundedCornerShape(4.dp, 10.dp, 10.dp, 4.dp))
+                .background(Brush.verticalGradient(listOf(tint, tint.copy(alpha = 0.6f)))),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(b.type, color = Cream, fontSize = 22.sp, fontFamily = FontFamily.Serif, fontWeight = FontWeight.Bold)
         }
+        Spacer(Modifier.height(8.dp))
+        Text(b.title, color = Cream, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 }
 
-class LoadedPdf(private val descriptor: ParcelFileDescriptor, val renderer: PdfRenderer) {
-    @Synchronized fun render(index: Int): Bitmap {
-        val p = renderer.openPage(index)
-        val width = 1400
-        val height = (width.toFloat() * p.height / p.width).toInt().coerceAtLeast(1)
-        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        bmp.eraseColor(android.graphics.Color.WHITE)
-        p.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-        p.close()
-        return bmp
+@Composable
+fun PdfReader(uri: Uri, onBack: () -> Unit) {
+    val context = LocalContext.current
+    BackHandler(onBack = onBack)
+
+    val holder = remember(uri) {
+        try {
+            val pfd: ParcelFileDescriptor? = context.contentResolver.openFileDescriptor(uri, "r")
+            if (pfd != null) Pair(pfd, PdfRenderer(pfd)) else null
+        } catch (e: Exception) {
+            null
+        }
     }
-    fun close() { try { renderer.close() } catch (_: Exception) {}; try { descriptor.close() } catch (_: Exception) {} }
+    DisposableEffect(holder) {
+        onDispose {
+            try { holder?.second?.close() } catch (_: Exception) {}
+            try { holder?.first?.close() } catch (_: Exception) {}
+        }
+    }
+
+    val renderer = holder?.second
+    val total = renderer?.pageCount ?: 0
+    var page by remember { mutableIntStateOf(0) }
+    var bitmap by remember { mutableStateOf<Bitmap?>(null) }
+    val widthPx = context.resources.displayMetrics.widthPixels
+
+    LaunchedEffect(page, renderer) {
+        if (renderer != null) {
+            bitmap = withContext(Dispatchers.IO) {
+                val p = renderer.openPage(page)
+                try {
+                    val h = (widthPx.toFloat() * p.height / p.width).toInt()
+                    val bmp = Bitmap.createBitmap(widthPx, h, Bitmap.Config.ARGB_8888)
+                    bmp.eraseColor(android.graphics.Color.WHITE)
+                    p.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    bmp
+                } finally {
+                    p.close()
+                }
+            }
+        }
+    }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(Brush.verticalGradient(listOf(Color(0xFF2A1B12), Color(0xFF0F0A07))))
+            .systemBarsPadding()
+            .padding(16.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier
+                    .glass(RoundedCornerShape(50))
+                    .clickable(onClick = onBack)
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) { Text("← ফিরে যাও", color = Cream, fontSize = 14.sp) }
+            Spacer(Modifier.weight(1f))
+            Text("${page + 1} / $total", color = Muted, fontSize = 14.sp)
+        }
+        Spacer(Modifier.height(12.dp))
+        Box(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .pointerInput(page) {
+                    var dx = 0f
+                    detectHorizontalDragGestures(
+                        onDragStart = { dx = 0f },
+                        onDragEnd = {
+                            if (dx < -120f && page < total - 1) page++
+                            else if (dx > 120f && page > 0) page--
+                        },
+                        onHorizontalDrag = { _, d -> dx += d }
+                    )
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            val bmp = bitmap
+            if (renderer == null) {
+                Text("এই PDF খোলা গেল না", color = Muted)
+            } else if (bmp != null) {
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = null,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(RoundedCornerShape(6.dp)),
+                    contentScale = ContentScale.Fit
+                )
+            } else {
+                Text("লোড হচ্ছে...", color = Muted)
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Box(
+                Modifier
+                    .glass(RoundedCornerShape(50))
+                    .clickable { if (page > 0) page-- }
+                    .padding(horizontal = 28.dp, vertical = 10.dp)
+            ) { Text("‹", color = Cream, fontSize = 26.sp) }
+            Box(
+                Modifier
+                    .glass(RoundedCornerShape(50))
+                    .clickable { if (page < total - 1) page++ }
+                    .padding(horizontal = 28.dp, vertical = 10.dp)
+            ) { Text("›", color = Cream, fontSize = 26.sp) }
+        }
+    }
 }
