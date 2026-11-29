@@ -39,10 +39,12 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -63,6 +65,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
@@ -77,14 +80,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
@@ -97,6 +110,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -117,10 +132,12 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 val Cream = Color(0xFFF3E6C8)
 val Gold = Color(0xFFC98A3B)
 val Muted = Color(0xFFB89B72)
+const val PIF = 3.1415927f
 
 data class BookItem(val title: String, val path: String, val type: String)
 
@@ -130,7 +147,7 @@ object Fg {
 }
 
 class Prefs {
-    var effect by mutableStateOf("3D")
+    var effect by mutableStateOf("Curl")
     var theme by mutableStateOf("Light")
     var dim by mutableFloatStateOf(0f)
     var fontSize by mutableIntStateOf(18)
@@ -175,7 +192,7 @@ class Prefs {
 
 fun loadPrefs(c: Context, p: Prefs) {
     val s = c.getSharedPreferences("settings", Context.MODE_PRIVATE)
-    p.effect = s.getString("effect", "3D") ?: "3D"
+    p.effect = s.getString("effect", "Curl") ?: "Curl"
     p.theme = s.getString("theme", "Light") ?: "Light"
     p.fontSize = s.getInt("font", 18)
     p.sound = s.getBoolean("sound", true)
@@ -403,6 +420,310 @@ fun scanStorage(): List<File> {
     return out
 }
 
+/* ---------- Annotations (pen, highlight, notes) ---------- */
+
+val PEN_COLORS = intArrayOf(0xFF222222.toInt(), 0xFFD32F2F.toInt(), 0xFF1976D2.toInt(), 0xFF2E7D32.toInt())
+val HL_COLORS = intArrayOf(0xFFFFEB3B.toInt(), 0xFF8BC34A.toInt(), 0xFFFF80AB.toInt(), 0xFF64B5F6.toInt())
+val PEN_W = floatArrayOf(0.0025f, 0.005f, 0.009f)
+val HL_W = floatArrayOf(0.018f, 0.03f, 0.045f)
+
+class InkStroke(val hl: Boolean, val color: Int, val w: Float, val pts: List<Offset>)
+
+class NoteItem(val x: Float, val y: Float, val text: String)
+
+class NoteEdit(val page: Int, val note: NoteItem?, val x: Float, val y: Float)
+
+class PageAnnot {
+    val strokes = mutableStateListOf<InkStroke>()
+    val notes = mutableStateListOf<NoteItem>()
+}
+
+fun annotFile(c: Context, path: String): File {
+    val dir = File(c.filesDir, "annot")
+    dir.mkdirs()
+    return File(dir, "${path.hashCode()}.json")
+}
+
+class AnnotStore(c: Context, path: String) {
+    private val pages = HashMap<Int, PageAnnot>()
+    private val file = annotFile(c, path)
+
+    init {
+        load()
+    }
+
+    fun page(i: Int): PageAnnot = pages.getOrPut(i) { PageAnnot() }
+
+    fun undo(i: Int) {
+        val pa = page(i)
+        if (pa.strokes.isNotEmpty()) {
+            pa.strokes.removeAt(pa.strokes.lastIndex)
+            save()
+        }
+    }
+
+    private fun load() {
+        try {
+            if (!file.exists()) return
+            val root = JSONObject(file.readText())
+            val arr = root.optJSONArray("pages") ?: return
+            for (k in 0 until arr.length()) {
+                val o = arr.getJSONObject(k)
+                val pa = page(o.getInt("p"))
+                val ss = o.optJSONArray("s")
+                if (ss != null) {
+                    for (j in 0 until ss.length()) {
+                        val so = ss.getJSONObject(j)
+                        val d = so.getJSONArray("d")
+                        val pts = ArrayList<Offset>()
+                        var m = 0
+                        while (m + 1 < d.length()) {
+                            pts.add(Offset(d.getDouble(m).toFloat(), d.getDouble(m + 1).toFloat()))
+                            m += 2
+                        }
+                        pa.strokes.add(InkStroke(so.optBoolean("h", false), so.getInt("c"), so.getDouble("w").toFloat(), pts))
+                    }
+                }
+                val ns = o.optJSONArray("n")
+                if (ns != null) {
+                    for (j in 0 until ns.length()) {
+                        val no = ns.getJSONObject(j)
+                        pa.notes.add(NoteItem(no.getDouble("x").toFloat(), no.getDouble("y").toFloat(), no.getString("t")))
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun save() {
+        try {
+            val root = JSONObject()
+            val arr = JSONArray()
+            pages.forEach { (i, pa) ->
+                if (pa.strokes.isEmpty() && pa.notes.isEmpty()) return@forEach
+                val o = JSONObject()
+                o.put("p", i)
+                val ss = JSONArray()
+                pa.strokes.forEach { st ->
+                    val so = JSONObject()
+                    so.put("h", st.hl)
+                    so.put("c", st.color)
+                    so.put("w", st.w.toDouble())
+                    val d = JSONArray()
+                    st.pts.forEach {
+                        d.put(it.x.toDouble())
+                        d.put(it.y.toDouble())
+                    }
+                    so.put("d", d)
+                    ss.put(so)
+                }
+                o.put("s", ss)
+                val ns = JSONArray()
+                pa.notes.forEach { n ->
+                    val no = JSONObject()
+                    no.put("x", n.x.toDouble())
+                    no.put("y", n.y.toDouble())
+                    no.put("t", n.text)
+                    ns.put(no)
+                }
+                o.put("n", ns)
+                arr.put(o)
+            }
+            root.put("pages", arr)
+            file.writeText(root.toString())
+        } catch (_: Throwable) {
+        }
+    }
+}
+
+fun DrawScope.drawAnnot(
+    pts: List<Offset>, hl: Boolean, color: Int, w: Float,
+    ox: Float, oy: Float, dw: Float, dh: Float
+) {
+    if (pts.isEmpty()) return
+    val col = Color(color).copy(alpha = if (hl) 0.38f else 1f)
+    val mode = if (hl) BlendMode.Multiply else BlendMode.SrcOver
+    val first = Offset(ox + pts[0].x * dw, oy + pts[0].y * dh)
+    if (pts.size == 1) {
+        drawCircle(col, radius = w / 2f, center = first, blendMode = mode)
+        return
+    }
+    val path = Path()
+    path.moveTo(first.x, first.y)
+    for (i in 1 until pts.size) {
+        val pr = Offset(ox + pts[i - 1].x * dw, oy + pts[i - 1].y * dh)
+        val q = Offset(ox + pts[i].x * dw, oy + pts[i].y * dh)
+        path.quadraticBezierTo(pr.x, pr.y, (pr.x + q.x) / 2f, (pr.y + q.y) / 2f)
+    }
+    drawPath(path, col, style = Stroke(width = w, cap = StrokeCap.Round, join = StrokeJoin.Round), blendMode = mode)
+}
+
+@Composable
+fun PageAnnotLayer(
+    idx: Int,
+    bmp: Bitmap?,
+    store: AnnotStore,
+    tool: String,
+    color: Int,
+    widthSel: Int,
+    onNote: (NoteItem?, Float, Float) -> Unit
+) {
+    if (bmp != null) {
+        val pa = store.page(idx)
+        val live = remember(idx) { mutableStateListOf<Offset>() }
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val W = constraints.maxWidth.toFloat()
+            val H = constraints.maxHeight.toFloat()
+            val s = min(W / bmp.width, H / bmp.height)
+            val dw = bmp.width * s
+            val dh = bmp.height * s
+            val ox = (W - dw) / 2f
+            val oy = (H - dh) / 2f
+            val hl = tool == "hl"
+            val wf = if (hl) HL_W[widthSel] else PEN_W[widthSel]
+
+            Canvas(Modifier.fillMaxSize()) {
+                for (st in pa.strokes) drawAnnot(st.pts, st.hl, st.color, st.w * dw, ox, oy, dw, dh)
+                if (live.isNotEmpty()) drawAnnot(live.toList(), hl, color, wf * dw, ox, oy, dw, dh)
+            }
+
+            val gesture: Modifier = when (tool) {
+                "pen", "hl" -> Modifier.pointerInput(tool, idx, W, H, color, widthSel) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        down.consume()
+                        live.clear()
+                        live.add(
+                            Offset(
+                                ((down.position.x - ox) / dw).coerceIn(0f, 1f),
+                                ((down.position.y - oy) / dh).coerceIn(0f, 1f)
+                            )
+                        )
+                        var cancelled = false
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            if (ev.changes.count { it.pressed } > 1) {
+                                cancelled = true
+                                break
+                            }
+                            val c = ev.changes.firstOrNull() ?: break
+                            if (!c.pressed) break
+                            live.add(
+                                Offset(
+                                    ((c.position.x - ox) / dw).coerceIn(0f, 1f),
+                                    ((c.position.y - oy) / dh).coerceIn(0f, 1f)
+                                )
+                            )
+                            c.consume()
+                        }
+                        if (!cancelled && live.isNotEmpty()) {
+                            pa.strokes.add(InkStroke(hl, color, wf, live.toList()))
+                            store.save()
+                        }
+                        live.clear()
+                    }
+                }
+                "eraser" -> Modifier.pointerInput(tool, idx, W, H) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        down.consume()
+                        var touched = false
+                        fun erase(pos: Offset) {
+                            val removed = pa.strokes.removeAll { st ->
+                                st.pts.any {
+                                    (Offset(ox + it.x * dw, oy + it.y * dh) - pos).getDistance() < 30f
+                                }
+                            }
+                            if (removed) touched = true
+                        }
+                        erase(down.position)
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            if (ev.changes.count { it.pressed } > 1) break
+                            val c = ev.changes.firstOrNull() ?: break
+                            if (!c.pressed) break
+                            erase(c.position)
+                            c.consume()
+                        }
+                        if (touched) store.save()
+                    }
+                }
+                "note" -> Modifier.pointerInput(tool, idx, W, H) {
+                    detectTapGestures { pos ->
+                        onNote(
+                            null,
+                            ((pos.x - ox) / dw).coerceIn(0f, 1f),
+                            ((pos.y - oy) / dh).coerceIn(0f, 1f)
+                        )
+                    }
+                }
+                else -> Modifier
+            }
+            if (tool != "none") Box(Modifier.fillMaxSize().then(gesture))
+
+            pa.notes.forEach { n ->
+                Box(
+                    Modifier
+                        .offset { IntOffset((ox + n.x * dw).roundToInt() - 16, (oy + n.y * dh).roundToInt() - 16) }
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFFFFD54F))
+                        .clickable { onNote(n, n.x, n.y) },
+                    contentAlignment = Alignment.Center
+                ) { Text("📝", fontSize = 15.sp) }
+            }
+        }
+    }
+}
+
+@Composable
+fun AnnotBar(
+    tool: String,
+    onTool: (String) -> Unit,
+    color: Int,
+    onColor: (Int) -> Unit,
+    widthSel: Int,
+    onWidth: (Int) -> Unit,
+    onUndo: () -> Unit,
+    onDone: () -> Unit
+) {
+    val colors = if (tool == "hl") HL_COLORS else PEN_COLORS
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Chip("🖊 পেন", tool == "pen") { onTool("pen") }
+        Chip("🖍 হাইলাইট", tool == "hl") { onTool("hl") }
+        Chip("🧽 রাবার", tool == "eraser") { onTool("eraser") }
+        Chip("📝 নোট", tool == "note") { onTool("note") }
+        if (tool == "pen" || tool == "hl") {
+            colors.forEach { c ->
+                Box(
+                    Modifier
+                        .size(26.dp)
+                        .clip(CircleShape)
+                        .background(Color(c))
+                        .border(
+                            if (c == color) 3.dp else 1.dp,
+                            if (c == color) Cream else Color(0x66FFFFFF),
+                            CircleShape
+                        )
+                        .clickable { onColor(c) }
+                )
+            }
+            Chip("সরু", widthSel == 0) { onWidth(0) }
+            Chip("মাঝারি", widthSel == 1) { onWidth(1) }
+            Chip("মোটা", widthSel == 2) { onWidth(2) }
+        }
+        Chip("↶ আনডু", false, onUndo)
+        Chip("✓ শেষ", false, onDone)
+    }
+}
+
 /* ---------- Library state (favorites, shelves, recent) ---------- */
 
 class LibState(private val c: Context) {
@@ -501,7 +822,7 @@ fun bookId(b: BookItem): String = b.title + "|" + File(b.path).length()
 fun buildBackup(c: Context, books: List<BookItem>, lib: LibState, prefs: Prefs): String {
     val root = JSONObject()
     root.put("app", "Book")
-    root.put("version", 1)
+    root.put("version", 2)
     val p = JSONObject()
     p.put("effect", prefs.effect)
     p.put("theme", prefs.theme)
@@ -522,6 +843,10 @@ fun buildBackup(c: Context, books: List<BookItem>, lib: LibState, prefs: Prefs):
         val sh = JSONArray()
         lib.shelves.forEach { (n, l) -> if (b.path in l) sh.put(n) }
         o.put("shelves", sh)
+        val af = annotFile(c, b.path)
+        if (af.exists()) {
+            try { o.put("annot", af.readText()) } catch (_: Throwable) {}
+        }
         bs.put(bookId(b), o)
     }
     root.put("books", bs)
@@ -553,6 +878,14 @@ fun applyBookData(c: Context, path: String, o: JSONObject, lib: LibState) {
     val sh = o.optJSONArray("shelves")
     if (sh != null) {
         for (i in 0 until sh.length()) lib.addToShelf(sh.getString(i), path)
+    }
+    val an = o.optString("annot", "")
+    if (an.isNotEmpty()) {
+        try {
+            val af = annotFile(c, path)
+            if (!af.exists()) af.writeText(an)
+        } catch (_: Throwable) {
+        }
     }
 }
 
@@ -1356,7 +1689,7 @@ fun Library(
             onDismissRequest = { menuBook = null },
             title = { Text(mb.title.substringBeforeLast('.'), maxLines = 2, overflow = TextOverflow.Ellipsis) },
             text = {
-                Column(Modifier.verticalScrollCompat()) {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
                     TextButton(onClick = { lib.toggleFav(mb.path) }) {
                         Text(if (mb.path in lib.favs) "♥ প্রিয় থেকে সরাও" else "♥ প্রিয়তে রাখো")
                     }
@@ -1391,13 +1724,6 @@ fun Library(
         )
     }
 }
-
-@Composable
-fun Modifier.verticalScrollCompat(): Modifier =
-    this.then(Modifier.androidxVerticalScroll(rememberScrollState()))
-
-fun Modifier.androidxVerticalScroll(state: androidx.compose.foundation.ScrollState): Modifier =
-    this.then(androidx.compose.foundation.verticalScroll(state))
 
 @Composable
 fun Chip(label: String, selected: Boolean, onClick: () -> Unit) {
@@ -1581,6 +1907,8 @@ fun ReaderFrame(
     bookmarkLabel: (Int) -> String = { "" },
     onToggleBookmark: () -> Unit = {},
     onJumpBookmark: (Int) -> Unit = {},
+    topExtra: (@Composable () -> Unit)? = null,
+    annotBar: (@Composable () -> Unit)? = null,
     body: @Composable BoxScope.() -> Unit
 ) {
     var panel by remember { mutableStateOf(false) }
@@ -1603,6 +1931,10 @@ fun ReaderFrame(
                 Spacer(Modifier.weight(1f))
                 Text(counter, color = Muted, fontSize = 13.sp)
                 Spacer(Modifier.width(8.dp))
+                if (topExtra != null) {
+                    topExtra()
+                    Spacer(Modifier.width(8.dp))
+                }
                 if (bookmarks != null) {
                     Chip(if (marked) "★" else "☆", marked, onToggleBookmark)
                     Spacer(Modifier.width(8.dp))
@@ -1617,6 +1949,10 @@ fun ReaderFrame(
                     .clip(RoundedCornerShape(6.dp)),
                 content = body
             )
+            if (annotBar != null) {
+                Spacer(Modifier.height(8.dp))
+                annotBar()
+            }
             Spacer(Modifier.height(6.dp))
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Box(
@@ -1665,7 +2001,11 @@ fun ReaderFrame(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text("পাতা উল্টানো", color = Cream, fontSize = 14.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Chip("কাগজ বাঁকানো", prefs.effect == "Curl") { prefs.effect = "Curl" }
                     Chip("3D ফ্লিপ", prefs.effect == "3D") { prefs.effect = "3D" }
                     Chip("স্লাইড", prefs.effect == "Slide") { prefs.effect = "Slide" }
                     Chip("নেই", prefs.effect == "None") { prefs.effect = "None" }
@@ -1717,6 +2057,7 @@ fun ReaderFrame(
 class ZoomState {
     var zoom by mutableFloatStateOf(1f)
     var offset by mutableStateOf(Offset.Zero)
+    var drawMode = false
 
     fun reset() {
         zoom = 1f
@@ -1736,7 +2077,7 @@ fun Modifier.zoomable(zs: ZoomState): Modifier = this
             do {
                 val event = awaitPointerEvent()
                 val pressed = event.changes.count { it.pressed }
-                if (pressed >= 2 || zs.zoom > 1.01f) {
+                if (pressed >= 2 || (zs.zoom > 1.01f && !zs.drawMode)) {
                     val zc = event.calculateZoom()
                     val pan = event.calculatePan()
                     val nz = (zs.zoom * zc).coerceIn(1f, 5f)
@@ -1754,7 +2095,7 @@ fun Modifier.zoomable(zs: ZoomState): Modifier = this
         }
     }
 
-/* ---------- Flip engine ---------- */
+/* ---------- Flip engine (3D / slide) ---------- */
 
 @Composable
 fun Layer(bg: Color, rotY: Float = 0f, shade: Float = 0f, content: @Composable () -> Unit) {
@@ -1857,6 +2198,272 @@ fun FlipBook(
     }
 }
 
+/* ---------- Real paper curl ---------- */
+
+fun DrawScope.drawFitImg(img: ImageBitmap, filter: ColorFilter?) {
+    val s = min(size.width / img.width, size.height / img.height)
+    val dw = img.width * s
+    val dh = img.height * s
+    drawImage(
+        img,
+        dstOffset = IntOffset(((size.width - dw) / 2f).roundToInt(), ((size.height - dh) / 2f).roundToInt()),
+        dstSize = IntSize(max(1, dw.roundToInt()), max(1, dh.roundToInt())),
+        colorFilter = filter
+    )
+}
+
+fun DrawScope.drawCurl(a: ImageBitmap, q: Float, paper: Color, filter: ColorFilter?) {
+    val W = size.width
+    val H = size.height
+    val s = min(W / a.width, H / a.height)
+    val dw = a.width * s
+    val dh = a.height * s
+    val ox = (W - dw) / 2f
+    val oy = (H - dh) / 2f
+    val r = dw * 0.085f
+    val p = dw - q * (dw + r)
+    val dstO = IntOffset(ox.roundToInt(), oy.roundToInt())
+    val dstS = IntSize(max(1, dw.roundToInt()), max(1, dh.roundToInt()))
+    val half = PIF / 2f
+
+    // shadow cast on the page below, right of the curl crest
+    val crest = p + r
+    if (crest < dw) {
+        val left = max(0f, crest)
+        val wdt = min(r * 2.4f, dw - left)
+        if (wdt > 0f) {
+            drawRect(
+                Brush.horizontalGradient(
+                    listOf(Color(0x66000000), Color.Transparent),
+                    startX = ox + left,
+                    endX = ox + left + r * 2.4f
+                ),
+                topLeft = Offset(ox + left, oy),
+                size = Size(wdt, dh)
+            )
+        }
+    }
+
+    // flat part of the turning page
+    val flatEnd = min(p, dw)
+    if (flatEnd > 0f) {
+        clipRect(left = ox, top = 0f, right = ox + flatEnd, bottom = H) {
+            drawImage(a, dstOffset = dstO, dstSize = dstS, colorFilter = filter)
+        }
+    }
+
+    // flap start edge and its shadow on the flat page
+    val c = 2f * p + PIF * r
+    val backL = max(0f, c - dw)
+    val backR = min(p, dw)
+    val hasBack = (c - dw) < p && backR > backL
+    if (hasBack && backL > 0f) {
+        val sh = 34f
+        drawRect(
+            Brush.horizontalGradient(
+                listOf(Color.Transparent, Color(0x55000000)),
+                startX = ox + backL - sh,
+                endX = ox + backL
+            ),
+            topLeft = Offset(ox + max(0f, backL - sh), oy),
+            size = Size(min(sh, backL), dh)
+        )
+    }
+
+    // curved part
+    val wrapEnd = min(dw, p + PIF * r)
+    var x0 = max(p, 0f)
+    while (x0 < wrapEnd) {
+        val x1 = min(x0 + 3f, wrapEnd)
+        val t0 = (x0 - p) / r
+        val t1 = (x1 - p) / r
+        val sc0 = p + r * sin(t0)
+        val sc1 = p + r * sin(t1)
+        val left = min(sc0, sc1)
+        val right = max(sc0, sc1)
+        if (right > 0f && left < dw) {
+            val dl = ox + left
+            val wd = max(1f, right - left) + 1f
+            if (t0 < half) {
+                val sxi = min((x0 / s).toInt(), a.width - 1)
+                val swi = max(1, min(((x1 - x0) / s).roundToInt(), a.width - sxi))
+                drawImage(
+                    a,
+                    srcOffset = IntOffset(sxi, 0),
+                    srcSize = IntSize(swi, a.height),
+                    dstOffset = IntOffset(dl.roundToInt(), oy.roundToInt()),
+                    dstSize = IntSize(max(1, wd.roundToInt()), dstS.height),
+                    colorFilter = filter
+                )
+                drawRect(Color.Black.copy(alpha = 0.20f * t0 / half), Offset(dl, oy), Size(wd, dh))
+            } else {
+                drawRect(paper, Offset(dl, oy), Size(wd, dh))
+                val k = (t0 - half) / half
+                drawRect(
+                    Color.Black.copy(alpha = (0.10f + 0.20f * (1f - k)).coerceIn(0f, 1f)),
+                    Offset(dl, oy),
+                    Size(wd, dh)
+                )
+            }
+        }
+        x0 = x1
+    }
+
+    // flat back side of the flap
+    if (hasBack) {
+        drawRect(paper, Offset(ox + backL, oy), Size(backR - backL, dh))
+        clipRect(left = ox + backL, top = 0f, right = ox + backR, bottom = H) {
+            scale(-1f, 1f, pivot = Offset(ox + c / 2f, 0f)) {
+                drawImage(a, dstOffset = dstO, dstSize = dstS, alpha = 0.10f, colorFilter = filter)
+            }
+        }
+        drawRect(
+            Brush.horizontalGradient(
+                listOf(Color.Transparent, Color(0x30000000)),
+                startX = ox + backL,
+                endX = ox + backR
+            ),
+            topLeft = Offset(ox + backL, oy),
+            size = Size(backR - backL, dh)
+        )
+    }
+}
+
+@Composable
+fun CurlBook(
+    total: Int,
+    target: Int,
+    onTarget: (Int) -> Unit,
+    bg: Color,
+    filter: ColorFilter?,
+    sound: Boolean,
+    zs: ZoomState,
+    swipeEnabled: Boolean,
+    getBmp: (Int) -> Bitmap?,
+    modifier: Modifier = Modifier,
+    overlay: @Composable (Int) -> Unit = {}
+) {
+    var cur by remember { mutableIntStateOf(target.coerceIn(0, max(0, total - 1))) }
+    var mode by remember { mutableIntStateOf(0) }
+    var qv by remember { mutableFloatStateOf(0f) }
+    var locked by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+
+    fun settle(m: Int, complete: Boolean) {
+        if (locked) return
+        scope.launch {
+            locked = true
+            if (complete && sound) PageSound.play()
+            val goal = if (m == 1) (if (complete) 1f else 0f) else (if (complete) 0f else 1f)
+            animate(qv, goal, animationSpec = tween(320, easing = FastOutSlowInEasing)) { v, _ -> qv = v }
+            if (complete) cur = if (m == 1) cur + 1 else cur - 1
+            mode = 0
+            qv = 0f
+            if (complete) onTarget(cur)
+            locked = false
+        }
+    }
+
+    LaunchedEffect(target, locked) {
+        if (!locked && target != cur && target in 0 until total) {
+            if (target == cur + 1) {
+                mode = 1
+                qv = 0f
+                settle(1, true)
+            } else if (target == cur - 1) {
+                mode = 2
+                qv = 1f
+                settle(2, true)
+            } else {
+                cur = target
+                mode = 0
+            }
+        }
+    }
+
+    val aIdx = if (mode == 2) cur - 1 else cur
+    val bIdx = if (mode == 1) cur + 1 else if (mode == 2) cur else -1
+    val aBmp = getBmp(aIdx)
+    val bBmp = if (bIdx >= 0) getBmp(bIdx) else null
+    val aImg = remember(aBmp) { aBmp?.asImageBitmap() }
+    val bImg = remember(bBmp) { bBmp?.asImageBitmap() }
+
+    Box(
+        modifier.pointerInput(total, swipeEnabled, sound) {
+            var dm = 0
+            var startX = 0f
+            detectHorizontalDragGestures(
+                onDragStart = { dm = 0 },
+                onDragEnd = {
+                    if (dm != 0) {
+                        val m = dm
+                        dm = 0
+                        settle(m, if (m == 1) qv > 0.2f else qv < 0.8f)
+                    }
+                },
+                onDragCancel = {
+                    if (dm != 0) {
+                        val m = dm
+                        dm = 0
+                        settle(m, false)
+                    }
+                },
+                onHorizontalDrag = { change, dx ->
+                    if (swipeEnabled && !locked) {
+                        val w = size.width.toFloat()
+                        if (dm == 0) {
+                            if (dx < 0f && cur < total - 1) {
+                                dm = 1
+                                mode = 1
+                                startX = change.previousPosition.x
+                            } else if (dx > 0f && cur > 0) {
+                                dm = 2
+                                mode = 2
+                                startX = change.previousPosition.x
+                            }
+                        }
+                        if (dm == 1) {
+                            qv = ((startX - change.position.x) / (w * 0.85f)).coerceIn(0f, 1f)
+                            change.consume()
+                        } else if (dm == 2) {
+                            qv = (1f - (change.position.x - startX) / (w * 0.85f)).coerceIn(0f, 1f)
+                            change.consume()
+                        }
+                    }
+                }
+            )
+        }
+    ) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .zoomable(zs)
+        ) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .graphicsLayer(
+                        scaleX = zs.zoom,
+                        scaleY = zs.zoom,
+                        translationX = zs.offset.x,
+                        translationY = zs.offset.y
+                    )
+            ) {
+                Canvas(Modifier.fillMaxSize()) {
+                    drawRect(bg)
+                    if (mode == 0) {
+                        if (aImg != null) drawFitImg(aImg, filter)
+                    } else {
+                        if (bImg != null) drawFitImg(bImg, filter)
+                        if (aImg != null) drawCurl(aImg, qv, bg, filter)
+                    }
+                }
+                if (mode == 0) overlay(cur)
+            }
+        }
+    }
+}
+
 /* ---------- PDF ---------- */
 
 val pdfLock = Mutex()
@@ -1900,6 +2507,15 @@ fun PdfReader(book: BookItem, prefs: Prefs, onBack: () -> Unit) {
     val zs = remember { ZoomState() }
     var bms by remember { mutableStateOf(loadBookmarks(context, book.path)) }
 
+    val store = remember(book.path) { AnnotStore(context, book.path) }
+    var annotOn by remember { mutableStateOf(false) }
+    var tool by remember { mutableStateOf("none") }
+    var penColor by remember { mutableIntStateOf(PEN_COLORS[1]) }
+    var hlColor by remember { mutableIntStateOf(HL_COLORS[0]) }
+    var widthSel by remember { mutableIntStateOf(1) }
+    var noteEdit by remember { mutableStateOf<NoteEdit?>(null) }
+    zs.drawMode = tool != "none"
+
     LaunchedEffect(target) {
         zs.reset()
         savePos(context, book.path, target)
@@ -1923,6 +2539,37 @@ fun PdfReader(book: BookItem, prefs: Prefs, onBack: () -> Unit) {
     }
 
     val marked = target in bms
+    val eff = prefs.effect
+
+    val overlay: @Composable (Int) -> Unit = { i ->
+        PageAnnotLayer(
+            idx = i,
+            bmp = cache[i],
+            store = store,
+            tool = tool,
+            color = if (tool == "hl") hlColor else penColor,
+            widthSel = widthSel,
+            onNote = { n, x, y -> noteEdit = NoteEdit(i, n, x, y) }
+        )
+    }
+
+    val bar: (@Composable () -> Unit)? = if (annotOn) {
+        @Composable {
+            AnnotBar(
+                tool = tool,
+                onTool = { tool = it },
+                color = if (tool == "hl") hlColor else penColor,
+                onColor = { if (tool == "hl") hlColor = it else penColor = it },
+                widthSel = widthSel,
+                onWidth = { widthSel = it },
+                onUndo = { store.undo(target) },
+                onDone = {
+                    annotOn = false
+                    tool = "none"
+                }
+            )
+        }
+    } else null
 
     ReaderFrame(
         prefs = prefs,
@@ -1940,14 +2587,37 @@ fun PdfReader(book: BookItem, prefs: Prefs, onBack: () -> Unit) {
             bms = if (marked) bms.filter { it != target } else (bms + target).sorted()
             saveBookmarks(context, book.path, bms)
         },
-        onJumpBookmark = { target = it.coerceIn(0, max(0, total - 1)) }
+        onJumpBookmark = { target = it.coerceIn(0, max(0, total - 1)) },
+        topExtra = {
+            Chip("✏", annotOn) {
+                annotOn = !annotOn
+                tool = if (annotOn) "pen" else "none"
+            }
+        },
+        annotBar = bar
     ) {
         if (renderer == null || total == 0) {
             Text("এই PDF খোলা গেল না", color = Muted, modifier = Modifier.align(Alignment.Center))
+        } else if (eff == "Curl") {
+            CurlBook(
+                total = total,
+                target = target,
+                onTarget = { target = it },
+                bg = prefs.paperBg(),
+                filter = prefs.pdfFilter(),
+                sound = prefs.sound,
+                zs = zs,
+                swipeEnabled = zs.zoom <= 1.01f && tool == "none",
+                getBmp = { cache[it] },
+                modifier = Modifier.fillMaxSize(),
+                overlay = overlay
+            )
         } else {
             FlipBook(
-                total, prefs.effect, target, { target = it }, prefs.paperBg(),
-                Modifier.fillMaxSize(), swipeEnabled = zs.zoom <= 1.01f, sound = prefs.sound
+                total, eff, target, { target = it }, prefs.paperBg(),
+                Modifier.fillMaxSize(),
+                swipeEnabled = zs.zoom <= 1.01f && tool == "none",
+                sound = prefs.sound
             ) { i ->
                 val bmp = cache[i]
                 Box(
@@ -1956,27 +2626,74 @@ fun PdfReader(book: BookItem, prefs: Prefs, onBack: () -> Unit) {
                         .zoomable(zs),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (bmp != null) {
-                        Image(
-                            bitmap = bmp.asImageBitmap(),
-                            contentDescription = null,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .graphicsLayer(
-                                    scaleX = zs.zoom,
-                                    scaleY = zs.zoom,
-                                    translationX = zs.offset.x,
-                                    translationY = zs.offset.y
-                                ),
-                            contentScale = ContentScale.Fit,
-                            colorFilter = prefs.pdfFilter()
-                        )
-                    } else {
-                        Text("লোড হচ্ছে...", color = prefs.textColor())
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .graphicsLayer(
+                                scaleX = zs.zoom,
+                                scaleY = zs.zoom,
+                                translationX = zs.offset.x,
+                                translationY = zs.offset.y
+                            )
+                    ) {
+                        if (bmp != null) {
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = null,
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.Fit,
+                                colorFilter = prefs.pdfFilter()
+                            )
+                            overlay(i)
+                        } else {
+                            Text("লোড হচ্ছে...", color = prefs.textColor(), modifier = Modifier.align(Alignment.Center))
+                        }
                     }
                 }
             }
         }
+    }
+
+    val ne = noteEdit
+    if (ne != null) {
+        var text by remember(ne) { mutableStateOf(ne.note?.text ?: "") }
+        AlertDialog(
+            onDismissRequest = { noteEdit = null },
+            title = { Text("নোট (পাতা ${ne.page + 1})") },
+            text = {
+                Box(Modifier.fillMaxWidth().glass(RoundedCornerShape(12.dp)).padding(12.dp)) {
+                    if (text.isEmpty()) Text("এখানে লেখো...", color = Muted, fontSize = 15.sp)
+                    BasicTextField(
+                        value = text,
+                        onValueChange = { text = it },
+                        textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
+                        cursorBrush = SolidColor(Gold),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val pa = store.page(ne.page)
+                    ne.note?.let { pa.notes.remove(it) }
+                    if (text.isNotBlank()) pa.notes.add(NoteItem(ne.x, ne.y, text.trim()))
+                    store.save()
+                    noteEdit = null
+                }) { Text("সেভ") }
+            },
+            dismissButton = {
+                Row {
+                    if (ne.note != null) {
+                        TextButton(onClick = {
+                            store.page(ne.page).notes.remove(ne.note)
+                            store.save()
+                            noteEdit = null
+                        }) { Text("মুছো") }
+                    }
+                    TextButton(onClick = { noteEdit = null }) { Text("বন্ধ") }
+                }
+            }
+        )
     }
 }
 
@@ -2027,6 +2744,8 @@ fun ComicReader(book: BookItem, prefs: Prefs, onBack: () -> Unit) {
         }
     }
 
+    val eff = prefs.effect
+
     ReaderFrame(
         prefs = prefs,
         counter = if (total > 0) "${target + 1} / $total" else "",
@@ -2039,9 +2758,22 @@ fun ComicReader(book: BookItem, prefs: Prefs, onBack: () -> Unit) {
     ) {
         if (zf == null || total == 0) {
             Text("এই comic খোলা গেল না", color = Muted, modifier = Modifier.align(Alignment.Center))
+        } else if (eff == "Curl") {
+            CurlBook(
+                total = total,
+                target = target,
+                onTarget = { target = it },
+                bg = Color(0xFF111111),
+                filter = null,
+                sound = prefs.sound,
+                zs = zs,
+                swipeEnabled = zs.zoom <= 1.01f,
+                getBmp = { cache[it] },
+                modifier = Modifier.fillMaxSize()
+            )
         } else {
             FlipBook(
-                total, prefs.effect, target, { target = it }, Color(0xFF111111),
+                total, eff, target, { target = it }, Color(0xFF111111),
                 Modifier.fillMaxSize(), swipeEnabled = zs.zoom <= 1.01f, sound = prefs.sound
             ) { i ->
                 val bmp = cache[i]
@@ -2200,6 +2932,7 @@ fun EpubWebReader(book: BookItem, spine: List<File>, prefs: Prefs, onBack: () ->
     val key = "epub:" + book.path
     var bms by remember { mutableStateOf(loadBookmarks(context, key)) }
 
+    fun eff(): String = if (prefs.effect == "Curl") "3D" else prefs.effect
     fun cssHex(c: Color): String = String.format("#%06X", 0xFFFFFF and c.toArgb())
     fun zoomPct(): Int = (prefs.fontSize * 100f / 18f).toInt()
     fun curPos(): Int = chapter * 10000 + min(9999, page * 10000 / max(1, pageCount))
@@ -2262,14 +2995,15 @@ fun EpubWebReader(book: BookItem, spine: List<File>, prefs: Prefs, onBack: () ->
         if (busy || loading) return
         scope.launch {
             busy = true
+            val e = eff()
             val canNext = page < pageCount - 1
             val canPrev = page > 0
             val ok = if (forward) canNext || chapter < spine.size - 1 else canPrev || chapter > 0
             if (ok) {
                 if (prefs.sound) PageSound.play()
                 dir = if (forward) -1f else 1f
-                if (prefs.effect != "None") {
-                    fold.animateTo(1f, tween(if (prefs.effect == "Slide") 150 else 230, easing = FastOutSlowInEasing))
+                if (e != "None") {
+                    fold.animateTo(1f, tween(if (e == "Slide") 150 else 230, easing = FastOutSlowInEasing))
                 }
                 if (forward) {
                     if (canNext) gotoPage(page + 1) else loadChapter(chapter + 1, "start", 0f)
@@ -2282,8 +3016,8 @@ fun EpubWebReader(book: BookItem, spine: List<File>, prefs: Prefs, onBack: () ->
                     delay(30)
                     waited += 30
                 }
-                if (prefs.effect != "None") {
-                    fold.animateTo(0f, tween(if (prefs.effect == "Slide") 170 else 260, easing = FastOutSlowInEasing))
+                if (e != "None") {
+                    fold.animateTo(0f, tween(if (e == "Slide") 170 else 260, easing = FastOutSlowInEasing))
                 }
             }
             busy = false
@@ -2374,12 +3108,13 @@ fun EpubWebReader(book: BookItem, spine: List<File>, prefs: Prefs, onBack: () ->
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    if (prefs.effect == "3D") {
+                    val e = eff()
+                    if (e == "3D") {
                         rotationY = -80f * fold.value
                         cameraDistance = 14f * density
                         transformOrigin = TransformOrigin(0f, 0.5f)
                         alpha = 1f - 0.5f * fold.value
-                    } else if (prefs.effect == "Slide") {
+                    } else if (e == "Slide") {
                         translationX = dir * size.width * 0.25f * fold.value
                         alpha = 1f - 0.9f * fold.value
                     }
@@ -2462,6 +3197,7 @@ fun TextReader(book: BookItem, prefs: Prefs, onBack: () -> Unit) {
     var starts by remember { mutableStateOf<List<Int>>(emptyList()) }
     var charPos by remember { mutableIntStateOf(loadPos(context, book.path)) }
     var target by remember { mutableIntStateOf(0) }
+    val eff = if (prefs.effect == "Curl") "3D" else prefs.effect
 
     LaunchedEffect(book.path) {
         text = withContext(Dispatchers.IO) {
@@ -2517,7 +3253,7 @@ fun TextReader(book: BookItem, prefs: Prefs, onBack: () -> Unit) {
             } else {
                 key(s.size, prefs.fontSize) {
                     FlipBook(
-                        s.size, prefs.effect, target, { target = it }, prefs.paperBg(),
+                        s.size, eff, target, { target = it }, prefs.paperBg(),
                         Modifier.fillMaxSize(), sound = prefs.sound
                     ) { i ->
                         val a = s[i]
