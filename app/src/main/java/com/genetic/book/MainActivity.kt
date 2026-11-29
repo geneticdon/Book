@@ -10,6 +10,9 @@ import android.graphics.BitmapFactory
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.pdf.PdfRenderer
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -103,8 +106,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.net.URLDecoder
+import java.time.LocalDate
+import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 import kotlin.math.abs
 import kotlin.math.max
@@ -117,11 +124,17 @@ val Muted = Color(0xFFB89B72)
 
 data class BookItem(val title: String, val path: String, val type: String)
 
+object Fg {
+    @Volatile
+    var on = false
+}
+
 class Prefs {
     var effect by mutableStateOf("3D")
     var theme by mutableStateOf("Light")
     var dim by mutableFloatStateOf(0f)
     var fontSize by mutableIntStateOf(18)
+    var sound by mutableStateOf(true)
 
     fun paperBg(): Color = when (theme) {
         "Sepia" -> Color(0xFFF0E0B8)
@@ -160,6 +173,23 @@ class Prefs {
     }
 }
 
+fun loadPrefs(c: Context, p: Prefs) {
+    val s = c.getSharedPreferences("settings", Context.MODE_PRIVATE)
+    p.effect = s.getString("effect", "3D") ?: "3D"
+    p.theme = s.getString("theme", "Light") ?: "Light"
+    p.fontSize = s.getInt("font", 18)
+    p.sound = s.getBoolean("sound", true)
+}
+
+fun savePrefs(c: Context, p: Prefs) {
+    c.getSharedPreferences("settings", Context.MODE_PRIVATE).edit()
+        .putString("effect", p.effect)
+        .putString("theme", p.theme)
+        .putInt("font", p.fontSize)
+        .putBoolean("sound", p.sound)
+        .apply()
+}
+
 class MainActivity : ComponentActivity() {
     private var resumeTick by mutableIntStateOf(0)
 
@@ -176,7 +206,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        Fg.on = true
         resumeTick++
+    }
+
+    override fun onPause() {
+        super.onPause()
+        Fg.on = false
     }
 }
 
@@ -184,6 +220,58 @@ fun Modifier.glass(shape: Shape = RoundedCornerShape(22.dp)): Modifier = this
     .clip(shape)
     .background(Brush.linearGradient(listOf(Color(0x33FFFFFF), Color(0x0DFFFFFF))))
     .border(1.dp, Brush.linearGradient(listOf(Color(0x66FFFFFF), Color(0x11FFFFFF))), shape)
+
+/* ---------- Page sound ---------- */
+
+object PageSound {
+    private var track: AudioTrack? = null
+
+    fun play() {
+        try {
+            if (track == null) {
+                val sr = 22050
+                val n = (sr * 0.16f).toInt()
+                val data = ShortArray(n)
+                val rnd = java.util.Random(7)
+                var lp = 0f
+                for (i in 0 until n) {
+                    val t = i / n.toFloat()
+                    val env = if (t < 0.08f) t / 0.08f else (1f - t) / 0.92f
+                    val noise = rnd.nextFloat() * 2f - 1f
+                    lp += 0.35f * (noise - lp)
+                    val hp = noise - lp
+                    data[i] = (hp * env * env * 9000f).toInt().toShort()
+                }
+                val tr = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_GAME)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sr)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(n * 2)
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build()
+                tr.write(data, 0, n)
+                track = tr
+            }
+            val t = track
+            if (t != null) {
+                t.stop()
+                t.reloadStaticData()
+                t.play()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+}
 
 /* ---------- Storage ---------- */
 
@@ -269,13 +357,6 @@ fun saveProgress(c: Context, path: String, f: Float) {
 fun loadProgress(c: Context, path: String): Float =
     c.getSharedPreferences("prog", Context.MODE_PRIVATE).getFloat(path, 0f)
 
-fun setLast(c: Context, path: String) {
-    c.getSharedPreferences("app", Context.MODE_PRIVATE).edit().putString("last", path).apply()
-}
-
-fun getLast(c: Context): String? =
-    c.getSharedPreferences("app", Context.MODE_PRIVATE).getString("last", null)
-
 fun loadBookmarks(c: Context, key: String): List<Int> {
     val s = c.getSharedPreferences("bm", Context.MODE_PRIVATE).getString(key, "") ?: ""
     return s.split(",").mapNotNull { it.toIntOrNull() }
@@ -284,6 +365,16 @@ fun loadBookmarks(c: Context, key: String): List<Int> {
 fun saveBookmarks(c: Context, key: String, list: List<Int>) {
     c.getSharedPreferences("bm", Context.MODE_PRIVATE).edit()
         .putString(key, list.joinToString(",")).apply()
+}
+
+fun addSeconds(c: Context, path: String, s: Int) {
+    val sp = c.getSharedPreferences("stats", Context.MODE_PRIVATE)
+    val k = "d_" + LocalDate.now().toString()
+    val bk = "b_$path"
+    sp.edit()
+        .putLong(k, sp.getLong(k, 0L) + s)
+        .putLong(bk, sp.getLong(bk, 0L) + s)
+        .apply()
 }
 
 fun hasStorageAccess(c: Context): Boolean =
@@ -312,9 +403,255 @@ fun scanStorage(): List<File> {
     return out
 }
 
+/* ---------- Library state (favorites, shelves, recent) ---------- */
+
+class LibState(private val c: Context) {
+    var favs by mutableStateOf<Set<String>>(emptySet())
+    var shelves by mutableStateOf<Map<String, List<String>>>(emptyMap())
+    var opened by mutableStateOf<Map<String, Long>>(emptyMap())
+
+    init {
+        reload()
+    }
+
+    fun reload() {
+        val sp = c.getSharedPreferences("lib", Context.MODE_PRIVATE)
+        favs = HashSet(sp.getStringSet("favs", emptySet()) ?: emptySet())
+        val m = LinkedHashMap<String, List<String>>()
+        try {
+            val o = JSONObject(sp.getString("shelves", "{}") ?: "{}")
+            o.keys().forEach { k ->
+                val a = o.getJSONArray(k)
+                m[k] = (0 until a.length()).map { a.getString(it) }
+            }
+        } catch (_: Throwable) {
+        }
+        shelves = m
+        val op = HashMap<String, Long>()
+        c.getSharedPreferences("opened", Context.MODE_PRIVATE).all.forEach { (k, v) ->
+            if (v is Long) op[k] = v
+        }
+        opened = op
+    }
+
+    private fun saveFavs() {
+        c.getSharedPreferences("lib", Context.MODE_PRIVATE).edit()
+            .putStringSet("favs", HashSet(favs)).apply()
+    }
+
+    private fun saveShelves() {
+        val o = JSONObject()
+        shelves.forEach { (k, v) -> o.put(k, JSONArray(v)) }
+        c.getSharedPreferences("lib", Context.MODE_PRIVATE).edit()
+            .putString("shelves", o.toString()).apply()
+    }
+
+    fun addFav(p: String) {
+        if (p !in favs) {
+            favs = favs + p
+            saveFavs()
+        }
+    }
+
+    fun toggleFav(p: String) {
+        favs = if (p in favs) favs - p else favs + p
+        saveFavs()
+    }
+
+    fun createShelf(n: String) {
+        val t = n.trim()
+        if (t.isNotEmpty() && t !in shelves) {
+            shelves = shelves + (t to emptyList<String>())
+            saveShelves()
+        }
+    }
+
+    fun deleteShelf(n: String) {
+        shelves = shelves - n
+        saveShelves()
+    }
+
+    fun addToShelf(n: String, p: String) {
+        createShelf(n)
+        val l = shelves[n] ?: return
+        if (p !in l) {
+            shelves = shelves + (n to (l + p))
+            saveShelves()
+        }
+    }
+
+    fun removeFromShelf(n: String, p: String) {
+        val l = shelves[n] ?: return
+        shelves = shelves + (n to (l - p))
+        saveShelves()
+    }
+
+    fun setOpened(p: String, t: Long) {
+        opened = opened + (p to t)
+        c.getSharedPreferences("opened", Context.MODE_PRIVATE).edit().putLong(p, t).apply()
+    }
+
+    fun touch(p: String) = setOpened(p, System.currentTimeMillis())
+}
+
+/* ---------- Backup / restore ---------- */
+
+fun bookId(b: BookItem): String = b.title + "|" + File(b.path).length()
+
+fun buildBackup(c: Context, books: List<BookItem>, lib: LibState, prefs: Prefs): String {
+    val root = JSONObject()
+    root.put("app", "Book")
+    root.put("version", 1)
+    val p = JSONObject()
+    p.put("effect", prefs.effect)
+    p.put("theme", prefs.theme)
+    p.put("font", prefs.fontSize)
+    p.put("sound", prefs.sound)
+    root.put("prefs", p)
+    val bs = JSONObject()
+    books.forEach { b ->
+        val o = JSONObject()
+        o.put("title", b.title)
+        o.put("pos", loadPos(c, b.path))
+        o.put("epos", loadPos(c, "epub:" + b.path))
+        o.put("prog", loadProgress(c, b.path).toDouble())
+        o.put("bm", loadBookmarks(c, b.path).joinToString(","))
+        o.put("ebm", loadBookmarks(c, "epub:" + b.path).joinToString(","))
+        o.put("fav", b.path in lib.favs)
+        o.put("opened", lib.opened[b.path] ?: 0L)
+        val sh = JSONArray()
+        lib.shelves.forEach { (n, l) -> if (b.path in l) sh.put(n) }
+        o.put("shelves", sh)
+        bs.put(bookId(b), o)
+    }
+    root.put("books", bs)
+    root.put("shelfNames", JSONArray(lib.shelves.keys.toList()))
+    val st = JSONObject()
+    c.getSharedPreferences("stats", Context.MODE_PRIVATE).all.forEach { (k, v) ->
+        if (k.startsWith("d_") && v is Long) st.put(k, v)
+    }
+    root.put("stats", st)
+    return root.toString()
+}
+
+fun applyBookData(c: Context, path: String, o: JSONObject, lib: LibState) {
+    val pos = o.optInt("pos", 0)
+    if (loadPos(c, path) == 0 && pos > 0) savePos(c, path, pos)
+    val epos = o.optInt("epos", 0)
+    if (loadPos(c, "epub:$path") == 0 && epos > 0) savePos(c, "epub:$path", epos)
+    val prog = o.optDouble("prog", 0.0).toFloat()
+    if (loadProgress(c, path) < prog) saveProgress(c, path, prog)
+    val bm = (loadBookmarks(c, path) + o.optString("bm", "").split(",").mapNotNull { it.toIntOrNull() })
+        .distinct().sorted()
+    if (bm.isNotEmpty()) saveBookmarks(c, path, bm)
+    val ebm = (loadBookmarks(c, "epub:$path") + o.optString("ebm", "").split(",").mapNotNull { it.toIntOrNull() })
+        .distinct().sorted()
+    if (ebm.isNotEmpty()) saveBookmarks(c, "epub:$path", ebm)
+    if (o.optBoolean("fav", false)) lib.addFav(path)
+    val op = o.optLong("opened", 0L)
+    if (op > (lib.opened[path] ?: 0L)) lib.setOpened(path, op)
+    val sh = o.optJSONArray("shelves")
+    if (sh != null) {
+        for (i in 0 until sh.length()) lib.addToShelf(sh.getString(i), path)
+    }
+}
+
+fun applyPending(c: Context, b: BookItem, lib: LibState) {
+    val sp = c.getSharedPreferences("restore", Context.MODE_PRIVATE)
+    val id = bookId(b)
+    val s = sp.getString(id, null) ?: return
+    try {
+        applyBookData(c, b.path, JSONObject(s), lib)
+    } catch (_: Throwable) {
+    }
+    sp.edit().remove(id).apply()
+}
+
+fun restoreBackup(c: Context, text: String, books: List<BookItem>, lib: LibState, prefs: Prefs): Int {
+    val root = JSONObject(text)
+    root.optJSONObject("prefs")?.let { p ->
+        prefs.effect = p.optString("effect", prefs.effect)
+        prefs.theme = p.optString("theme", prefs.theme)
+        prefs.fontSize = p.optInt("font", prefs.fontSize)
+        prefs.sound = p.optBoolean("sound", prefs.sound)
+    }
+    val names = root.optJSONArray("shelfNames")
+    if (names != null) {
+        for (i in 0 until names.length()) lib.createShelf(names.getString(i))
+    }
+    val st = root.optJSONObject("stats")
+    if (st != null) {
+        val sp = c.getSharedPreferences("stats", Context.MODE_PRIVATE)
+        val e = sp.edit()
+        st.keys().forEach { k ->
+            val v = st.optLong(k, 0L)
+            if (v > sp.getLong(k, 0L)) e.putLong(k, v)
+        }
+        e.apply()
+    }
+    val bs = root.optJSONObject("books") ?: return 0
+    val pend = c.getSharedPreferences("restore", Context.MODE_PRIVATE).edit()
+    val ids = books.associateBy { bookId(it) }
+    var matched = 0
+    bs.keys().forEach { id ->
+        val o = bs.getJSONObject(id)
+        val b = ids[id]
+        if (b != null) {
+            applyBookData(c, b.path, o, lib)
+            matched++
+        } else {
+            pend.putString(id, o.toString())
+        }
+    }
+    pend.apply()
+    return matched
+}
+
 /* ---------- Covers ---------- */
 
 val coverLock = Mutex()
+
+fun imgExt(n: String): Boolean {
+    val l = n.lowercase()
+    return l.endsWith(".jpg") || l.endsWith(".jpeg") || l.endsWith(".png") || l.endsWith(".webp")
+}
+
+fun natKey(s: String): String = s.lowercase().replace(Regex("\\d+")) { it.value.padStart(8, '0') }
+
+fun comicNames(zf: ZipFile): List<String> =
+    zf.entries().toList().filter { !it.isDirectory && imgExt(it.name) }.map { it.name }.sortedBy { natKey(it) }
+
+fun decodeComic(zf: ZipFile, name: String, maxW: Int): Bitmap? {
+    return try {
+        val e = zf.getEntry(name)
+        if (e == null) {
+            null
+        } else {
+            val bytes = zf.getInputStream(e).use { it.readBytes() }
+            val o = BitmapFactory.Options()
+            o.inJustDecodeBounds = true
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
+            var s = 1
+            while (o.outWidth / s > maxW) s *= 2
+            val o2 = BitmapFactory.Options()
+            o2.inSampleSize = s
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o2)
+        }
+    } catch (t: Throwable) {
+        null
+    }
+}
+
+fun comicCover(path: String): Bitmap? {
+    return try {
+        ZipFile(File(path)).use { zf ->
+            val n = comicNames(zf).firstOrNull()
+            if (n == null) null else decodeComic(zf, n, 360)
+        }
+    } catch (t: Throwable) {
+        null
+    }
+}
 
 fun pdfCover(path: String): Bitmap? {
     return try {
@@ -386,6 +723,7 @@ fun loadCover(c: Context, b: BookItem): Bitmap? {
     val bmp = when (b.type) {
         "PDF" -> pdfCover(b.path)
         "EPUB" -> epubCover(b.path)
+        "Comic" -> comicCover(b.path)
         else -> null
     } ?: return null
     try {
@@ -408,9 +746,12 @@ fun rememberCover(b: BookItem): State<Bitmap?> {
 @Composable
 fun App(resumeTick: Int) {
     val context = LocalContext.current
-    val prefs = remember { Prefs() }
+    val scope = rememberCoroutineScope()
+    val prefs = remember { Prefs().also { loadPrefs(context, it) } }
+    val lib = remember { LibState(context) }
     var showSplash by remember { mutableStateOf(true) }
     var reading by remember { mutableStateOf<BookItem?>(null) }
+    var showStats by remember { mutableStateOf(false) }
     val books = remember { mutableStateListOf<BookItem>().apply { addAll(loadBooks(context)) } }
     var access by remember { mutableStateOf(hasStorageAccess(context)) }
     var scanning by remember { mutableStateOf(false) }
@@ -420,9 +761,75 @@ fun App(resumeTick: Int) {
         scanTick++
     }
 
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val text = buildBackup(context, books.toList(), lib, prefs)
+                val ok = withContext(Dispatchers.IO) {
+                    try {
+                        context.contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                        true
+                    } catch (e: Throwable) {
+                        false
+                    }
+                }
+                Toast.makeText(
+                    context,
+                    if (ok) "ব্যাকআপ সেভ হয়েছে" else "ব্যাকআপ সেভ করা যায়নি",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val text = withContext(Dispatchers.IO) {
+                    try {
+                        context.contentResolver.openInputStream(uri)?.use { String(it.readBytes(), Charsets.UTF_8) }
+                    } catch (e: Throwable) {
+                        null
+                    }
+                }
+                if (text == null) {
+                    Toast.makeText(context, "ফাইল পড়া যায়নি", Toast.LENGTH_LONG).show()
+                } else {
+                    try {
+                        val n = restoreBackup(context, text, books.toList(), lib, prefs)
+                        lib.reload()
+                        Toast.makeText(
+                            context,
+                            "ফিরে এসেছে। $n টি বইয়ের তথ্য মিলেছে, বাকিগুলো বই পাওয়া গেলেই মিলবে",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } catch (e: Throwable) {
+                        Toast.makeText(context, "এটা ঠিক ব্যাকআপ ফাইল না", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
         delay(3000)
         showSplash = false
+    }
+
+    LaunchedEffect(prefs.effect, prefs.theme, prefs.fontSize, prefs.sound) {
+        savePrefs(context, prefs)
+    }
+
+    LaunchedEffect(reading?.path) {
+        val p = reading?.path
+        if (p != null) {
+            while (true) {
+                delay(10000)
+                if (Fg.on) addSeconds(context, p, 10)
+            }
+        }
     }
 
     LaunchedEffect(resumeTick, scanTick) {
@@ -437,7 +844,9 @@ fun App(resumeTick: Int) {
             var changed = false
             found.forEach { f ->
                 if (f.absolutePath !in hidden && f.absolutePath !in have) {
-                    books.add(BookItem(f.name, f.absolutePath, typeOf(f.name)))
+                    val nb = BookItem(f.name, f.absolutePath, typeOf(f.name))
+                    books.add(nb)
+                    applyPending(context, nb, lib)
                     changed = true
                 }
             }
@@ -451,6 +860,7 @@ fun App(resumeTick: Int) {
                 books.clear()
                 books.addAll(sorted)
                 saveBooks(context, books)
+                lib.reload()
             }
             scanning = false
         }
@@ -476,18 +886,34 @@ fun App(resumeTick: Int) {
     val r = reading
     if (showSplash) {
         Splash()
+    } else if (showStats) {
+        StatsScreen(books) { showStats = false }
     } else if (r != null) {
         if (r.type == "PDF") PdfReader(r, prefs) { reading = null }
         else if (r.type == "EPUB") EpubReader(r, prefs) { reading = null }
+        else if (r.type == "Comic") ComicReader(r, prefs) { reading = null }
         else TextReader(r, prefs) { reading = null }
     } else {
-        Library(books, scanning, access, requestAccess) { b ->
+        Library(
+            books = books,
+            lib = lib,
+            scanning = scanning,
+            access = access,
+            onRequestAccess = requestAccess,
+            onStats = { showStats = true },
+            onExport = { exportLauncher.launch("Book-backup.json") },
+            onImport = { importLauncher.launch(arrayOf("*/*")) }
+        ) { b ->
             when (b.type) {
-                "PDF", "EPUB", "Text" -> {
-                    setLast(context, b.path)
-                    reading = b
+                "PDF", "EPUB", "Text", "Comic" -> {
+                    if (b.path.lowercase().endsWith(".cbr")) {
+                        Toast.makeText(context, "CBR এখনো সাপোর্ট করে না, CBZ ব্যবহার করো", Toast.LENGTH_SHORT).show()
+                    } else {
+                        lib.touch(b.path)
+                        reading = b
+                    }
                 }
-                else -> Toast.makeText(context, "এই format-এর reader পরের ধাপে আসছে", Toast.LENGTH_SHORT).show()
+                else -> Toast.makeText(context, "এই format-এর reader নেই", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -573,25 +999,131 @@ fun Splash() {
     }
 }
 
+/* ---------- Stats screen ---------- */
+
+fun fmtTime(sec: Long): String {
+    val h = sec / 3600
+    val m = (sec % 3600) / 60
+    return if (h > 0) "$h ঘণ্টা $m মিনিট" else "$m মিনিট"
+}
+
+@Composable
+fun StatsScreen(books: List<BookItem>, onBack: () -> Unit) {
+    val context = LocalContext.current
+    BackHandler(onBack = onBack)
+    val sp = context.getSharedPreferences("stats", Context.MODE_PRIVATE)
+    val today = LocalDate.now()
+    val days = (6 downTo 0).map { today.minusDays(it.toLong()) }
+    val secs = days.map { sp.getLong("d_$it", 0L) }
+    val mx = max(60L, secs.maxOrNull() ?: 0L)
+    var total = 0L
+    sp.all.forEach { (k, v) -> if (k.startsWith("d_") && v is Long) total += v }
+    var streak = 0
+    var d = today
+    if (sp.getLong("d_$d", 0L) == 0L) d = d.minusDays(1)
+    while (sp.getLong("d_$d", 0L) > 0L) {
+        streak++
+        d = d.minusDays(1)
+    }
+    val finished = books.count { loadProgress(context, it.path) >= 0.97f }
+    val started = books.count { loadProgress(context, it.path) > 0.01f }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(Brush.verticalGradient(listOf(Color(0xFF2A1B12), Color(0xFF0F0A07))))
+            .systemBarsPadding()
+            .padding(20.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Chip("← ফিরে", false, onBack)
+            Spacer(Modifier.width(14.dp))
+            Text("পড়ার হিসাব", color = Cream, fontSize = 24.sp, fontFamily = FontFamily.Serif, fontWeight = FontWeight.Bold)
+        }
+        Spacer(Modifier.height(24.dp))
+        Column(Modifier.fillMaxWidth().glass().padding(18.dp)) {
+            Text("আজ", color = Muted, fontSize = 13.sp)
+            Text(fmtTime(secs.last()), color = Cream, fontSize = 28.sp, fontFamily = FontFamily.Serif)
+        }
+        Spacer(Modifier.height(14.dp))
+        Column(Modifier.fillMaxWidth().glass().padding(18.dp)) {
+            Text("গত ৭ দিন", color = Muted, fontSize = 13.sp)
+            Spacer(Modifier.height(12.dp))
+            Row(
+                Modifier.fillMaxWidth().height(130.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.Bottom
+            ) {
+                for (i in 0 until 7) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("${secs[i] / 60}", color = Muted, fontSize = 10.sp)
+                        Spacer(Modifier.height(3.dp))
+                        Box(
+                            Modifier
+                                .width(22.dp)
+                                .height(max(3f, 90f * secs[i] / mx).dp)
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(Gold)
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(days[i].dayOfWeek.name.take(3), color = Muted, fontSize = 10.sp)
+                    }
+                }
+            }
+            Text("(মিনিটে)", color = Muted, fontSize = 10.sp)
+        }
+        Spacer(Modifier.height(14.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            Column(Modifier.weight(1f).glass().padding(16.dp)) {
+                Text("মোট সময়", color = Muted, fontSize = 12.sp)
+                Text(fmtTime(total), color = Cream, fontSize = 16.sp)
+            }
+            Column(Modifier.weight(1f).glass().padding(16.dp)) {
+                Text("টানা দিন", color = Muted, fontSize = 12.sp)
+                Text("$streak দিন", color = Cream, fontSize = 16.sp)
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            Column(Modifier.weight(1f).glass().padding(16.dp)) {
+                Text("শুরু করেছি", color = Muted, fontSize = 12.sp)
+                Text("$started টি বই", color = Cream, fontSize = 16.sp)
+            }
+            Column(Modifier.weight(1f).glass().padding(16.dp)) {
+                Text("শেষ করেছি", color = Muted, fontSize = 12.sp)
+                Text("$finished টি বই", color = Cream, fontSize = 16.sp)
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+        Text("সময় গোনা হয় শুধু বই খোলা থাকা অবস্থায়।", color = Muted, fontSize = 12.sp)
+    }
+}
+
 /* ---------- Library ---------- */
 
 @Composable
 fun Library(
     books: SnapshotStateList<BookItem>,
+    lib: LibState,
     scanning: Boolean,
     access: Boolean,
     onRequestAccess: () -> Unit,
+    onStats: () -> Unit,
+    onExport: () -> Unit,
+    onImport: () -> Unit,
     onOpen: (BookItem) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val categories = listOf("All", "PDF", "EPUB", "Comic", "Text", "Other")
-    var category by remember { mutableStateOf("All") }
+    var filter by remember { mutableStateOf("All") }
+    var sortRecent by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var toRemove by remember { mutableStateOf<BookItem?>(null) }
-    val lastPath = remember { getLast(context) }
-    val lastBook = books.firstOrNull { it.path == lastPath }
+    var menuBook by remember { mutableStateOf<BookItem?>(null) }
+    var toolsOpen by remember { mutableStateOf(false) }
+    var newShelfOpen by remember { mutableStateOf(false) }
+    var newShelfName by remember { mutableStateOf("") }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) {
@@ -600,18 +1132,37 @@ fun Library(
                 val added = withContext(Dispatchers.IO) { uris.mapNotNull { copyIntoApp(context, it) } }
                 added.forEach { nb ->
                     val dup = books.any { it.title == nb.title && File(it.path).length() == File(nb.path).length() }
-                    if (dup) File(nb.path).delete() else books.add(nb)
+                    if (dup) {
+                        File(nb.path).delete()
+                    } else {
+                        books.add(nb)
+                        applyPending(context, nb, lib)
+                    }
                 }
                 saveBooks(context, books)
+                lib.reload()
                 busy = false
             }
         }
     }
 
-    val shown = books.filter {
-        (category == "All" || it.type == category) &&
-                (query.isBlank() || it.title.contains(query.trim(), ignoreCase = true))
+    val recent = books
+        .filter { (lib.opened[it.path] ?: 0L) > 0L }
+        .sortedByDescending { lib.opened[it.path] ?: 0L }
+        .take(10)
+
+    val filtered = books.filter { b ->
+        val okF = when {
+            filter == "All" -> true
+            filter == "FAV" -> b.path in lib.favs
+            filter.startsWith("T:") -> b.type == filter.substring(2)
+            filter.startsWith("S:") -> b.path in (lib.shelves[filter.substring(2)] ?: emptyList())
+            else -> true
+        }
+        okF && (query.isBlank() || b.title.contains(query.trim(), ignoreCase = true))
     }
+    val shown = if (sortRecent) filtered.sortedByDescending { lib.opened[it.path] ?: 0L }
+    else filtered.sortedBy { it.title.lowercase() }
 
     Box(
         Modifier
@@ -641,6 +1192,13 @@ fun Library(
                         color = Muted, fontSize = 14.sp
                     )
                 }
+                Box(
+                    Modifier
+                        .glass(CircleShape)
+                        .clickable { toolsOpen = true }
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                ) { Text("☰", color = Cream, fontSize = 22.sp) }
+                Spacer(Modifier.width(10.dp))
                 Box(
                     Modifier
                         .glass(CircleShape)
@@ -696,7 +1254,26 @@ fun Library(
                 Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                categories.forEach { c -> Chip(c, c == category) { category = c } }
+                Chip("All", filter == "All") { filter = "All" }
+                Chip("♥ প্রিয়", filter == "FAV") { filter = "FAV" }
+                lib.shelves.keys.forEach { n ->
+                    Chip("📚 $n", filter == "S:$n") { filter = "S:$n" }
+                }
+                Chip("＋ Shelf", false) { newShelfOpen = true }
+                listOf("PDF", "EPUB", "Comic", "Text", "Other").forEach { t ->
+                    Chip(t, filter == "T:$t") { filter = "T:$t" }
+                }
+                Chip(if (sortRecent) "↕ সবশেষ পড়া" else "↕ নাম", false) { sortRecent = !sortRecent }
+            }
+            if (filter.startsWith("S:")) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "🗑 এই shelf মুছো (বই মুছবে না)", color = Muted, fontSize = 12.sp,
+                    modifier = Modifier.clickable {
+                        lib.deleteShelf(filter.substring(2))
+                        filter = "All"
+                    }.padding(vertical = 4.dp)
+                )
             }
             Spacer(Modifier.height(16.dp))
             if (shown.isEmpty()) {
@@ -704,6 +1281,7 @@ fun Library(
                     Text(
                         if (scanning) "বই খোঁজা হচ্ছে..."
                         else if (query.isNotBlank()) "কোনো বই পাওয়া যায়নি"
+                        else if (filter != "All") "এখানে কোনো বই নেই"
                         else "এখনো কোনো বই নেই।\nউপরের + চেপে বই যোগ করো।",
                         color = Muted, textAlign = TextAlign.Center, fontSize = 15.sp
                     )
@@ -715,15 +1293,84 @@ fun Library(
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                     contentPadding = PaddingValues(bottom = 24.dp)
                 ) {
-                    if (lastBook != null && category == "All" && query.isBlank()) {
+                    if (recent.isNotEmpty() && filter == "All" && query.isBlank()) {
                         item(span = { GridItemSpan(maxLineSpan) }) {
-                            ContinueCard(lastBook) { onOpen(lastBook) }
+                            RecentBar(recent, onOpen)
                         }
                     }
-                    items(shown, key = { it.path }) { b -> BookCard(b, { onOpen(b) }, { toRemove = b }) }
+                    items(shown, key = { it.path }) { b ->
+                        BookCard(b, b.path in lib.favs, { onOpen(b) }, { menuBook = b })
+                    }
                 }
             }
         }
+    }
+
+    if (toolsOpen) {
+        AlertDialog(
+            onDismissRequest = { toolsOpen = false },
+            title = { Text("টুলস") },
+            text = {
+                Column {
+                    TextButton(onClick = { toolsOpen = false; onStats() }) { Text("📊 পড়ার হিসাব দেখো") }
+                    TextButton(onClick = { toolsOpen = false; onExport() }) { Text("💾 ব্যাকআপ তৈরি করো (Export)") }
+                    TextButton(onClick = { toolsOpen = false; onImport() }) { Text("📥 ব্যাকআপ ফিরিয়ে আনো (Import)") }
+                }
+            },
+            confirmButton = { TextButton(onClick = { toolsOpen = false }) { Text("বন্ধ") } }
+        )
+    }
+
+    if (newShelfOpen) {
+        AlertDialog(
+            onDismissRequest = { newShelfOpen = false },
+            title = { Text("নতুন shelf") },
+            text = {
+                Box(Modifier.fillMaxWidth().glass(RoundedCornerShape(12.dp)).padding(12.dp)) {
+                    if (newShelfName.isEmpty()) Text("যেমন: উপন্যাস", color = Muted, fontSize = 15.sp)
+                    BasicTextField(
+                        value = newShelfName,
+                        onValueChange = { newShelfName = it },
+                        singleLine = true,
+                        textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
+                        cursorBrush = SolidColor(Gold),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    lib.createShelf(newShelfName)
+                    if (newShelfName.isNotBlank()) filter = "S:" + newShelfName.trim()
+                    newShelfName = ""
+                    newShelfOpen = false
+                }) { Text("বানাও") }
+            },
+            dismissButton = { TextButton(onClick = { newShelfOpen = false }) { Text("না") } }
+        )
+    }
+
+    val mb = menuBook
+    if (mb != null) {
+        AlertDialog(
+            onDismissRequest = { menuBook = null },
+            title = { Text(mb.title.substringBeforeLast('.'), maxLines = 2, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column(Modifier.verticalScrollCompat()) {
+                    TextButton(onClick = { lib.toggleFav(mb.path) }) {
+                        Text(if (mb.path in lib.favs) "♥ প্রিয় থেকে সরাও" else "♥ প্রিয়তে রাখো")
+                    }
+                    lib.shelves.forEach { (n, l) ->
+                        val inShelf = mb.path in l
+                        TextButton(onClick = {
+                            if (inShelf) lib.removeFromShelf(n, mb.path) else lib.addToShelf(n, mb.path)
+                        }) { Text((if (inShelf) "✓ " else "＋ ") + "📚 " + n) }
+                    }
+                    TextButton(onClick = { menuBook = null; toRemove = mb }) { Text("✕ লাইব্রেরি থেকে সরাও") }
+                }
+            },
+            confirmButton = { TextButton(onClick = { menuBook = null }) { Text("ঠিক আছে") } }
+        )
     }
 
     val d = toRemove
@@ -744,6 +1391,13 @@ fun Library(
         )
     }
 }
+
+@Composable
+fun Modifier.verticalScrollCompat(): Modifier =
+    this.then(Modifier.androidxVerticalScroll(rememberScrollState()))
+
+fun Modifier.androidxVerticalScroll(state: androidx.compose.foundation.ScrollState): Modifier =
+    this.then(androidx.compose.foundation.verticalScroll(state))
 
 @Composable
 fun Chip(label: String, selected: Boolean, onClick: () -> Unit) {
@@ -777,23 +1431,35 @@ fun ProgressBar(f: Float) {
 }
 
 @Composable
-fun ContinueCard(b: BookItem, onClick: () -> Unit) {
+fun RecentBar(list: List<BookItem>, onOpen: (BookItem) -> Unit) {
+    Column(Modifier.fillMaxWidth()) {
+        Text("সম্প্রতি পড়া", color = Gold, fontSize = 13.sp)
+        Spacer(Modifier.height(8.dp))
+        Row(
+            Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            list.forEach { b -> RecentItem(b) { onOpen(b) } }
+        }
+        Spacer(Modifier.height(4.dp))
+    }
+}
+
+@Composable
+fun RecentItem(b: BookItem, onClick: () -> Unit) {
     val context = LocalContext.current
     val cover by rememberCover(b)
     val prog = loadProgress(context, b.path)
-    Row(
+    Column(
         Modifier
-            .fillMaxWidth()
-            .glass()
+            .width(92.dp)
             .clickable(onClick = onClick)
-            .padding(12.dp),
-        verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
             Modifier
-                .width(54.dp)
-                .height(76.dp)
-                .clip(RoundedCornerShape(3.dp, 7.dp, 7.dp, 3.dp))
+                .fillMaxWidth()
+                .height(128.dp)
+                .clip(RoundedCornerShape(4.dp, 8.dp, 8.dp, 4.dp))
                 .background(Color(0xFF6B3F1F))
         ) {
             val c = cover
@@ -805,24 +1471,24 @@ fun ContinueCard(b: BookItem, onClick: () -> Unit) {
                     contentScale = ContentScale.Crop
                 )
             }
+            Box(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .padding(6.dp)
+            ) { ProgressBar(prog) }
         }
-        Spacer(Modifier.width(14.dp))
-        Column(Modifier.weight(1f)) {
-            Text("এখন পড়ছি", color = Gold, fontSize = 12.sp)
-            Text(
-                b.title.substringBeforeLast('.'), color = Cream, fontSize = 15.sp,
-                maxLines = 2, overflow = TextOverflow.Ellipsis
-            )
-            Spacer(Modifier.height(8.dp))
-            ProgressBar(prog)
-            Spacer(Modifier.height(4.dp))
-            Text("${(prog * 100).toInt()}% পড়া হয়েছে", color = Muted, fontSize = 12.sp)
-        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            b.title.substringBeforeLast('.'), color = Cream, fontSize = 11.sp,
+            maxLines = 1, overflow = TextOverflow.Ellipsis
+        )
+        Text("${(prog * 100).toInt()}%", color = Muted, fontSize = 10.sp)
     }
 }
 
 @Composable
-fun BookCard(b: BookItem, onClick: () -> Unit, onRemove: () -> Unit) {
+fun BookCard(b: BookItem, fav: Boolean, onClick: () -> Unit, onMenu: () -> Unit) {
     val context = LocalContext.current
     val cover by rememberCover(b)
     val prog = loadProgress(context, b.path)
@@ -866,6 +1532,12 @@ fun BookCard(b: BookItem, onClick: () -> Unit, onRemove: () -> Unit) {
                     .fillMaxHeight()
                     .background(Brush.horizontalGradient(listOf(Color(0x66000000), Color.Transparent)))
             )
+            if (fav) {
+                Text(
+                    "♥", color = Color(0xFFE05A5A), fontSize = 16.sp,
+                    modifier = Modifier.align(Alignment.TopStart).padding(start = 14.dp, top = 8.dp)
+                )
+            }
             if (prog > 0.01f) {
                 Box(
                     Modifier
@@ -880,9 +1552,9 @@ fun BookCard(b: BookItem, onClick: () -> Unit, onRemove: () -> Unit) {
                     .padding(6.dp)
                     .clip(CircleShape)
                     .background(Color(0x99000000))
-                    .clickable(onClick = onRemove)
-                    .padding(horizontal = 9.dp, vertical = 3.dp)
-            ) { Text("✕", color = Cream, fontSize = 12.sp) }
+                    .clickable(onClick = onMenu)
+                    .padding(horizontal = 11.dp, vertical = 3.dp)
+            ) { Text("⋮", color = Cream, fontSize = 14.sp) }
         }
         Spacer(Modifier.height(8.dp))
         Text(
@@ -997,6 +1669,7 @@ fun ReaderFrame(
                     Chip("3D ফ্লিপ", prefs.effect == "3D") { prefs.effect = "3D" }
                     Chip("স্লাইড", prefs.effect == "Slide") { prefs.effect = "Slide" }
                     Chip("নেই", prefs.effect == "None") { prefs.effect = "None" }
+                    Chip(if (prefs.sound) "🔊 শব্দ" else "🔇 শব্দ", prefs.sound) { prefs.sound = !prefs.sound }
                 }
                 Text("থিম", color = Cream, fontSize = 14.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1039,6 +1712,48 @@ fun ReaderFrame(
     }
 }
 
+/* ---------- Zoom ---------- */
+
+class ZoomState {
+    var zoom by mutableFloatStateOf(1f)
+    var offset by mutableStateOf(Offset.Zero)
+
+    fun reset() {
+        zoom = 1f
+        offset = Offset.Zero
+    }
+}
+
+fun Modifier.zoomable(zs: ZoomState): Modifier = this
+    .pointerInput(zs) {
+        detectTapGestures(onDoubleTap = {
+            if (zs.zoom > 1.01f) zs.reset() else zs.zoom = 2.5f
+        })
+    }
+    .pointerInput(zs) {
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false)
+            do {
+                val event = awaitPointerEvent()
+                val pressed = event.changes.count { it.pressed }
+                if (pressed >= 2 || zs.zoom > 1.01f) {
+                    val zc = event.calculateZoom()
+                    val pan = event.calculatePan()
+                    val nz = (zs.zoom * zc).coerceIn(1f, 5f)
+                    val mx = (nz - 1f) * size.width / 2f
+                    val my = (nz - 1f) * size.height / 2f
+                    zs.zoom = nz
+                    zs.offset = if (nz <= 1.01f) Offset.Zero
+                    else Offset(
+                        (zs.offset.x + pan.x).coerceIn(-mx, mx),
+                        (zs.offset.y + pan.y).coerceIn(-my, my)
+                    )
+                    event.changes.forEach { if (it.positionChanged()) it.consume() }
+                }
+            } while (event.changes.any { it.pressed })
+        }
+    }
+
 /* ---------- Flip engine ---------- */
 
 @Composable
@@ -1075,6 +1790,7 @@ fun FlipBook(
     bg: Color,
     modifier: Modifier = Modifier,
     swipeEnabled: Boolean = true,
+    sound: Boolean = true,
     page: @Composable (Int) -> Unit
 ) {
     val prog = remember { Animatable(0f) }
@@ -1084,6 +1800,7 @@ fun FlipBook(
 
     LaunchedEffect(target) {
         if (target != from && target in 0 until total) {
+            if (sound) PageSound.play()
             if (effect == "None") {
                 from = target
                 to = target
@@ -1180,13 +1897,11 @@ fun PdfReader(book: BookItem, prefs: Prefs, onBack: () -> Unit) {
     var target by remember { mutableIntStateOf(loadPos(context, book.path).coerceAtLeast(0)) }
     val cache = remember { mutableStateMapOf<Int, Bitmap>() }
     val widthPx = (context.resources.displayMetrics.widthPixels * 1.5f).toInt()
-    var zoom by remember { mutableFloatStateOf(1f) }
-    var offset by remember { mutableStateOf(Offset.Zero) }
+    val zs = remember { ZoomState() }
     var bms by remember { mutableStateOf(loadBookmarks(context, book.path)) }
 
     LaunchedEffect(target) {
-        zoom = 1f
-        offset = Offset.Zero
+        zs.reset()
         savePos(context, book.path, target)
         if (total > 0) saveProgress(context, book.path, (target + 1f) / total)
     }
@@ -1232,45 +1947,13 @@ fun PdfReader(book: BookItem, prefs: Prefs, onBack: () -> Unit) {
         } else {
             FlipBook(
                 total, prefs.effect, target, { target = it }, prefs.paperBg(),
-                Modifier.fillMaxSize(), swipeEnabled = zoom <= 1.01f
+                Modifier.fillMaxSize(), swipeEnabled = zs.zoom <= 1.01f, sound = prefs.sound
             ) { i ->
                 val bmp = cache[i]
                 Box(
                     Modifier
                         .fillMaxSize()
-                        .pointerInput(Unit) {
-                            detectTapGestures(onDoubleTap = {
-                                if (zoom > 1.01f) {
-                                    zoom = 1f
-                                    offset = Offset.Zero
-                                } else {
-                                    zoom = 2.5f
-                                }
-                            })
-                        }
-                        .pointerInput(Unit) {
-                            awaitEachGesture {
-                                awaitFirstDown(requireUnconsumed = false)
-                                do {
-                                    val event = awaitPointerEvent()
-                                    val pressed = event.changes.count { it.pressed }
-                                    if (pressed >= 2 || zoom > 1.01f) {
-                                        val zc = event.calculateZoom()
-                                        val pan = event.calculatePan()
-                                        val nz = (zoom * zc).coerceIn(1f, 5f)
-                                        val mx = (nz - 1f) * size.width / 2f
-                                        val my = (nz - 1f) * size.height / 2f
-                                        zoom = nz
-                                        offset = if (nz <= 1.01f) Offset.Zero
-                                        else Offset(
-                                            (offset.x + pan.x).coerceIn(-mx, mx),
-                                            (offset.y + pan.y).coerceIn(-my, my)
-                                        )
-                                        event.changes.forEach { if (it.positionChanged()) it.consume() }
-                                    }
-                                } while (event.changes.any { it.pressed })
-                            }
-                        },
+                        .zoomable(zs),
                     contentAlignment = Alignment.Center
                 ) {
                     if (bmp != null) {
@@ -1280,16 +1963,110 @@ fun PdfReader(book: BookItem, prefs: Prefs, onBack: () -> Unit) {
                             modifier = Modifier
                                 .fillMaxSize()
                                 .graphicsLayer(
-                                    scaleX = zoom,
-                                    scaleY = zoom,
-                                    translationX = offset.x,
-                                    translationY = offset.y
+                                    scaleX = zs.zoom,
+                                    scaleY = zs.zoom,
+                                    translationX = zs.offset.x,
+                                    translationY = zs.offset.y
                                 ),
                             contentScale = ContentScale.Fit,
                             colorFilter = prefs.pdfFilter()
                         )
                     } else {
                         Text("লোড হচ্ছে...", color = prefs.textColor())
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* ---------- Comic (CBZ) ---------- */
+
+val comicLock = Mutex()
+
+@Composable
+fun ComicReader(book: BookItem, prefs: Prefs, onBack: () -> Unit) {
+    val context = LocalContext.current
+    val zf = remember(book.path) {
+        try { ZipFile(File(book.path)) } catch (e: Throwable) { null }
+    }
+    val names = remember(zf) {
+        if (zf == null) emptyList<String>()
+        else try { comicNames(zf) } catch (e: Throwable) { emptyList() }
+    }
+    DisposableEffect(zf) {
+        onDispose {
+            try { zf?.close() } catch (_: Throwable) {}
+        }
+    }
+    val total = names.size
+    var target by remember {
+        mutableIntStateOf(loadPos(context, book.path).coerceIn(0, max(0, total - 1)))
+    }
+    val cache = remember { mutableStateMapOf<Int, Bitmap>() }
+    val zs = remember { ZoomState() }
+    val maxW = (context.resources.displayMetrics.widthPixels * 1.6f).toInt()
+
+    LaunchedEffect(target) {
+        zs.reset()
+        savePos(context, book.path, target)
+        if (total > 0) saveProgress(context, book.path, (target + 1f) / total)
+    }
+
+    LaunchedEffect(target, zf) {
+        if (zf != null) {
+            for (i in listOf(target, target + 1, target - 1)) {
+                if (i in 0 until total && cache[i] == null) {
+                    val bmp = withContext(Dispatchers.IO) {
+                        comicLock.withLock { decodeComic(zf, names[i], maxW) }
+                    }
+                    if (bmp != null) cache[i] = bmp
+                }
+            }
+            cache.keys.filter { abs(it - target) > 2 }.forEach { cache.remove(it) }
+        }
+    }
+
+    ReaderFrame(
+        prefs = prefs,
+        counter = if (total > 0) "${target + 1} / $total" else "",
+        showFont = false,
+        onBack = onBack,
+        onPrev = { target = max(0, target - 1) },
+        onNext = { target = min(max(0, total - 1), target + 1) },
+        progress = if (total > 1) target / (total - 1f) else 0f,
+        onSeek = { f -> if (total > 0) target = (f * (total - 1)).roundToInt().coerceIn(0, total - 1) }
+    ) {
+        if (zf == null || total == 0) {
+            Text("এই comic খোলা গেল না", color = Muted, modifier = Modifier.align(Alignment.Center))
+        } else {
+            FlipBook(
+                total, prefs.effect, target, { target = it }, Color(0xFF111111),
+                Modifier.fillMaxSize(), swipeEnabled = zs.zoom <= 1.01f, sound = prefs.sound
+            ) { i ->
+                val bmp = cache[i]
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .zoomable(zs),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = null,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer(
+                                    scaleX = zs.zoom,
+                                    scaleY = zs.zoom,
+                                    translationX = zs.offset.x,
+                                    translationY = zs.offset.y
+                                ),
+                            contentScale = ContentScale.Fit
+                        )
+                    } else {
+                        Text("লোড হচ্ছে...", color = Muted)
                     }
                 }
             }
@@ -1489,6 +2266,7 @@ fun EpubWebReader(book: BookItem, spine: List<File>, prefs: Prefs, onBack: () ->
             val canPrev = page > 0
             val ok = if (forward) canNext || chapter < spine.size - 1 else canPrev || chapter > 0
             if (ok) {
+                if (prefs.sound) PageSound.play()
                 dir = if (forward) -1f else 1f
                 if (prefs.effect != "None") {
                     fold.animateTo(1f, tween(if (prefs.effect == "Slide") 150 else 230, easing = FastOutSlowInEasing))
@@ -1738,7 +2516,10 @@ fun TextReader(book: BookItem, prefs: Prefs, onBack: () -> Unit) {
                 Text("পাতা সাজানো হচ্ছে...", color = Muted, modifier = Modifier.align(Alignment.Center))
             } else {
                 key(s.size, prefs.fontSize) {
-                    FlipBook(s.size, prefs.effect, target, { target = it }, prefs.paperBg(), Modifier.fillMaxSize()) { i ->
+                    FlipBook(
+                        s.size, prefs.effect, target, { target = it }, prefs.paperBg(),
+                        Modifier.fillMaxSize(), sound = prefs.sound
+                    ) { i ->
                         val a = s[i]
                         val b = if (i + 1 < s.size) s[i + 1] else t.length
                         Box(Modifier.fillMaxSize().padding(24.dp)) {
